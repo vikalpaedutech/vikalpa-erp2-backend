@@ -235,6 +235,17 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
   // Enforce region access against the effective (verified) district.
   if (!admin) merged = merged.filter((r) => allowedDistricts.includes(clean(r.districtName)));
 
+  // Summary is based on the complete accessible dataset, independent of filters.
+  const summary = {
+    total: merged.length,
+    collegeTypes: Object.entries(merged.reduce((counts, row) => {
+      const type = clean(row.collegeType) || "Not Specified";
+      counts[type] = (counts[type] || 0) + 1;
+      return counts;
+    }, {})).map(([collegeType, count]) => ({ collegeType, count }))
+      .sort((a, b) => a.collegeType.localeCompare(b.collegeType)),
+  };
+
   // Apply filters after merging so changed verified values are used for
   // district, college type and search as well as for the displayed card.
   const selectedDistrict = clean(req.query.district);
@@ -244,7 +255,9 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
   const selectedBatch = clean(req.query.batch);
   if (selectedBatch) merged = merged.filter((r) => clean(r.batch) === selectedBatch);
   const selectedAdmissionYear = clean(req.query.admissionYear);
-  if (selectedAdmissionYear) merged = merged.filter((r) => clean(r.admissionYear) === selectedAdmissionYear);
+  if (selectedAdmissionYear) merged = merged.filter((r) =>
+    clean(r.admissionYear).replace(/\\.0$/, "") === selectedAdmissionYear.replace(/\\.0$/, "")
+  );
   const search = clean(req.query.search);
   if (search) {
     const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
@@ -259,6 +272,7 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
     success: true,
     data: merged.slice(start, start + limit),
     collegeTypes,
+    summary,
     pagination: {
       page,
       limit,
@@ -326,14 +340,18 @@ const buildHS100UniqueId = (studentName, fatherName, now = new Date()) => {
   const yyyy = now.getFullYear();
   const mm = String(now.getMonth() + 1).padStart(2, "0");
   const dd = String(now.getDate()).padStart(2, "0");
-  return `${namePart}-${yyyy}-${mm}-${dd}`;
+  const hh = String(now.getHours()).padStart(2, "0");
+  const min = String(now.getMinutes()).padStart(2, "0");
+  const sec = String(now.getSeconds()).padStart(2, "0");
+  const ms = String(now.getMilliseconds()).padStart(3, "0");
+  return `${namePart}-${yyyy}${mm}${dd}-${hh}${min}${sec}${ms}`;
 };
 
 export const createHS100Selection = asyncHandler(async (req, res) => {
   const admin = await isHS100SelectionAdmin(req);
   const allowedDistricts = await getAllowedDistrictNames(req);
   const data = normalize(req.body || {});
-  if (!admin && !allowedDistricts.includes(data.districtName)) throw new ApiError(403, "You do not have access to this district");
+  if (!admin && data.districtName && !allowedDistricts.includes(data.districtName)) throw new ApiError(403, "You do not have access to this district");
 
   // Unique ID is generated on the server; ignore any value sent by the client.
   const baseUniqueId = buildHS100UniqueId(data.student, data.father);

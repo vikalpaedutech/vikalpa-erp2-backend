@@ -59,6 +59,9 @@ const definitions = [
   ["Super 100 Create","super100.create","super100","create"],
   ["Super 100 Update","super100.update","super100","update"],
   ["Super 100 Deactivate","super100.delete","super100","delete"],
+  ["HS100 Selection View","super100.selection.view","super100","selection_view"],
+  ["HS100 Selection Create","super100.selection.create","super100","selection_create"],
+  ["HS100 Selection Update","super100.selection.update","super100","selection_update"],
 ];
 
 const descriptions = {

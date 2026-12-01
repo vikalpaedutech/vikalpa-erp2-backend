@@ -2,6 +2,15 @@ import XLSX from "xlsx";
 import { Super100Selection } from "../../models/student-management/super100selections.models.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 import { ApiError } from "../../utils/api-error.js";
+import { HS100SelectionVerified } from "../../models/student-management/hs100selectionsVerified.models.js";
+import { UserRegionAccess } from "../../models/user-management/userRegionAccess.models.js";
+import { District } from "../../models/region-management/district.models.js";
+import { Block } from "../../models/region-management/block.models.js";
+import { Center } from "../../models/region-management/center.models.js";
+import { UserRole } from "../../models/user-management/userRole.models.js";
+import { isAdminUser } from "../../utils/dashboard-access.utils.js";
+import crypto from "crypto";
+import { uploadToSpaces, deleteFromSpaces, getSignedUrlForSpacesKey } from "../../utils/space.utils.js";
 
 const fields = ["unqId","srn","rollnumber","batch","student","father","districtName","blockName","village","category","gender","parentProfession","parentIncome","placementDone","placementDetails","admissionYear","packagesInLpa","collegeType","collegeStatus","course","collegeName","branch","schoolName10th","fatherContact","personalContact","whatsapp","alterNateContact"];
 const clean = (v) => v === null || v === undefined ? "" : String(v).trim();
@@ -129,4 +138,326 @@ export const bulkUploadSuper100 = asyncHandler(async(req,res)=>{
     }
   }
   res.status(200).json({success:true,message:"Bulk upload processed",...results});
+});
+
+
+const isHS100SelectionAdmin = async (req) => {
+  // User documents in this ERP do not store roleCode/roleName directly.
+  // Resolve the active role through the UserRole -> Role mapping as well.
+  if (isAdminUser(req)) return true;
+  const assignedRoles = await UserRole.find({
+    userId: req.user._id,
+    isActive: true,
+  }).populate({ path: "roleId", select: "roleName roleCode" }).lean();
+
+  return assignedRoles.some(({ roleId }) => {
+    const code = String(roleId?.roleCode || "").trim().toLowerCase();
+    const name = String(roleId?.roleName || "").trim().toLowerCase();
+    return code === "admin" || code === "administrator" ||
+      name === "admin" || name === "administrator";
+  });
+};
+
+const getAllowedDistrictNames = async (req) => {
+  if (await isHS100SelectionAdmin(req)) {
+    // Use district names present in the student datasets too; this avoids
+    // hiding all students when the District master is incomplete/out of sync.
+    const [master, source, verified] = await Promise.all([
+      District.distinct("districtName"),
+      Super100Selection.distinct("districtName"),
+      HS100SelectionVerified.distinct("districtName"),
+    ]);
+    return [...new Set([...master, ...source, ...verified].map(clean).filter(Boolean))];
+  }
+
+  const access = await UserRegionAccess.find({ userId: req.user._id }).lean();
+  if (access.some((a) => a.scope === "global")) {
+    const [master, source, verified] = await Promise.all([
+      District.distinct("districtName"),
+      Super100Selection.distinct("districtName"),
+      HS100SelectionVerified.distinct("districtName"),
+    ]);
+    return [...new Set([...master, ...source, ...verified].map(clean).filter(Boolean))];
+  }
+
+  const districtIds = access.filter((a) => a.scope === "district" && a.districtId).map((a) => a.districtId);
+  const blockIds = access.filter((a) => a.scope === "block" && a.blockId).map((a) => a.blockId);
+  const centerIds = access.filter((a) => a.scope === "center" && a.centerId).map((a) => a.centerId);
+  if (blockIds.length) {
+    const blocks = await Block.find({ _id: { $in: blockIds } }).select("districtId").lean();
+    districtIds.push(...blocks.map((b) => b.districtId));
+  }
+  if (centerIds.length) {
+    const centers = await Center.find({ _id: { $in: centerIds } }).select("districtId").lean();
+    districtIds.push(...centers.map((c) => c.districtId));
+  }
+  if (!districtIds.length) return [];
+  return (await District.find({ _id: { $in: districtIds } }).distinct("districtName")).filter(Boolean);
+};
+
+export const listHS100SelectionDistricts = asyncHandler(async (req, res) => {
+  const districts = await getAllowedDistrictNames(req);
+  res.json({ success: true, data: districts.sort((a,b) => a.localeCompare(b)) });
+});
+
+export const listHS100Selections = asyncHandler(async (req, res) => {
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+  const admin = await isHS100SelectionAdmin(req);
+  const allowedDistricts = await getAllowedDistrictNames(req);
+  const sourceScope = admin ? {} : { districtName: { $in: allowedDistricts } };
+
+  // Fetch source students first, then overlay verified records. The verified
+  // document is authoritative for every field that has been edited.
+  const source = await Super100Selection.find(sourceScope).sort({ student: 1 }).lean();
+  const sourceIds = source.map((r) => r._id);
+  const [overrides, added] = await Promise.all([
+    sourceIds.length
+      ? HS100SelectionVerified.find({ sourceId: { $in: sourceIds } }).lean()
+      : Promise.resolve([]),
+    HS100SelectionVerified.find({
+      ...sourceScope,
+      $or: [{ sourceId: null }, { sourceId: { $exists: false } }],
+    }).lean(),
+  ]);
+
+  const overrideBySource = new Map(overrides.map((r) => [String(r.sourceId), r]));
+  let merged = [
+    ...source.map((r) => ({
+      ...r,
+      ...(overrideBySource.get(String(r._id)) || {}),
+      _id: r._id,
+      sourceId: r._id,
+    })),
+    ...added,
+  ];
+
+  // Enforce region access against the effective (verified) district.
+  if (!admin) merged = merged.filter((r) => allowedDistricts.includes(clean(r.districtName)));
+
+  // Apply filters after merging so changed verified values are used for
+  // district, college type and search as well as for the displayed card.
+  const selectedDistrict = clean(req.query.district);
+  if (selectedDistrict) merged = merged.filter((r) => clean(r.districtName) === selectedDistrict);
+  const selectedCollegeType = clean(req.query.collegeType);
+  if (selectedCollegeType) merged = merged.filter((r) => clean(r.collegeType) === selectedCollegeType);
+  const selectedBatch = clean(req.query.batch);
+  if (selectedBatch) merged = merged.filter((r) => clean(r.batch) === selectedBatch);
+  const selectedAdmissionYear = clean(req.query.admissionYear);
+  if (selectedAdmissionYear) merged = merged.filter((r) => clean(r.admissionYear) === selectedAdmissionYear);
+  const search = clean(req.query.search);
+  if (search) {
+    const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const searchable = ["student", "father", "srn", "rollnumber", "districtName", "collegeName", "collegeType", "unqId"];
+    merged = merged.filter((r) => searchable.some((key) => rx.test(clean(r[key]))));
+  }
+
+  merged.sort((a, b) => clean(a.student).localeCompare(clean(b.student)));
+  const collegeTypes = [...new Set(merged.map((r) => clean(r.collegeType)).filter(Boolean))].sort();
+  const start = (page - 1) * limit;
+  res.json({
+    success: true,
+    data: merged.slice(start, start + limit),
+    collegeTypes,
+    pagination: {
+      page,
+      limit,
+      total: merged.length,
+      totalPages: Math.max(1, Math.ceil(merged.length / limit)),
+    },
+  });
+});
+
+
+export const exportHS100Selections = asyncHandler(async (req, res) => {
+  const admin = await isHS100SelectionAdmin(req);
+  const allowedDistricts = await getAllowedDistrictNames(req);
+  const sourceScope = admin ? {} : { districtName: { $in: allowedDistricts } };
+  const source = await Super100Selection.find(sourceScope).lean();
+  const ids = source.map((r) => r._id);
+  const [overrides, added] = await Promise.all([
+    ids.length ? HS100SelectionVerified.find({ sourceId: { $in: ids } }).lean() : [],
+    HS100SelectionVerified.find({ ...sourceScope, $or: [{ sourceId: null }, { sourceId: { $exists: false } }] }).lean(),
+  ]);
+  const bySource = new Map(overrides.map((r) => [String(r.sourceId), r]));
+  let rows = [...source.map((r) => ({ ...r, ...(bySource.get(String(r._id)) || {}), _id: r._id })), ...added];
+  if (!admin) rows = rows.filter((r) => allowedDistricts.includes(clean(r.districtName)));
+  const filters = ["district", "batch", "admissionYear", "collegeType"];
+  for (const key of filters) {
+    const value = clean(req.query[key]);
+    if (value) {
+      const field = key === "district" ? "districtName" : key;
+      rows = rows.filter((r) => clean(r[field]) === value);
+    }
+  }
+  const search = clean(req.query.search);
+  if (search) {
+    const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    rows = rows.filter((r) => ["student", "father", "srn", "rollnumber", "districtName", "collegeName", "unqId"].some((k) => rx.test(clean(r[k]))));
+  }
+  const exportFields = [...fields, "sourceId", "photo", "photoKey", "photoFileName", "callingStatus", "callingSubStatus", "callingNotes", "callingLogs", "updatedBy", "createdAt", "updatedAt"];
+  const data = await Promise.all(rows.map(async (r) => {
+    let photoLink = r.photo?.url || "";
+    if (r.photo?.key) {
+      try { photoLink = await getSignedUrlForSpacesKey(r.photo.key, 7 * 24 * 60 * 60); } catch { /* keep stored URL as fallback */ }
+    }
+    return Object.fromEntries(exportFields.map((key) => [
+      key,
+      key === "photo" ? photoLink :
+      key === "photoKey" ? (r.photo?.key || "") :
+      key === "photoFileName" ? (r.photo?.fileName || "") :
+      key === "callingLogs" ? (r.callingLogs || []).map((x) => `${x.callingStatus} / ${x.callingSubStatus} / ${x.notes} / ${x.calledAt || ""}`).join(" | ") :
+      key === "updatedBy" || key === "sourceId" ? String(r[key] || "") :
+      r[key] ?? "",
+    ]));
+  }));
+  const ws = XLSX.utils.json_to_sheet(data, { header: exportFields });
+  ws["!cols"] = exportFields.map((key) => ({ wch: Math.min(40, Math.max(16, key.length + 2)) }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "HS100 Selection");
+  const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="hs100-selection-report.xlsx"');
+  res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").send(buffer);
+});
+
+const buildHS100UniqueId = (studentName, fatherName, now = new Date()) => {
+  const compactName = (value) => clean(value).replace(/[^a-z0-9]/gi, "");
+  const namePart = `${compactName(studentName)}${compactName(fatherName)}` || "HS100Student";
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  return `${namePart}-${yyyy}-${mm}-${dd}`;
+};
+
+export const createHS100Selection = asyncHandler(async (req, res) => {
+  const admin = await isHS100SelectionAdmin(req);
+  const allowedDistricts = await getAllowedDistrictNames(req);
+  const data = normalize(req.body || {});
+  if (!admin && !allowedDistricts.includes(data.districtName)) throw new ApiError(403, "You do not have access to this district");
+
+  // Unique ID is generated on the server; ignore any value sent by the client.
+  const baseUniqueId = buildHS100UniqueId(data.student, data.father);
+  let generatedUniqueId = baseUniqueId;
+  let suffix = 1;
+  while (await HS100SelectionVerified.exists({ unqId: generatedUniqueId })) {
+    suffix += 1;
+    generatedUniqueId = `${baseUniqueId}-${suffix}`;
+  }
+  data.unqId = generatedUniqueId;
+
+  const source = data.srn ? await Super100Selection.findOne({ srn: data.srn, districtName: data.districtName }).lean() : null;
+  let photo = undefined;
+  if (req.file) {
+    const ext = (req.file.originalname || "").split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "") || "jpg";
+    photo = await uploadToSpaces({ file: req.file, folder: "hs100-selection-photos", fileName: `${crypto.randomUUID()}.${ext}` });
+  }
+  const saved = await HS100SelectionVerified.create({ ...data, ...(photo ? { photo } : {}), sourceId: source?._id || null, verifiedBy: req.user._id, updatedBy: req.user._id });
+  res.status(201).json({ success: true, message: "HS100 selection added to verified collection", data: saved });
+});
+
+
+export const getHS100Selection = asyncHandler(async (req, res) => {
+  const source = await Super100Selection.findById(req.params.id).lean();
+  const verified = await HS100SelectionVerified.findOne({ sourceId: req.params.id }).lean();
+  const added = source ? null : await HS100SelectionVerified.findById(req.params.id).lean();
+  const record = source ? { ...source, ...(verified || {}), _id: source._id, sourceId: source._id } : added;
+  if (!record) throw new ApiError(404, "HS100 selection not found");
+  const allowed = await getAllowedDistrictNames(req);
+  if (!(await isHS100SelectionAdmin(req)) && !allowed.includes(record.districtName)) throw new ApiError(403, "You do not have access to this student");
+  if (record.photo?.key) record.photo.previewUrl = await getSignedUrlForSpacesKey(record.photo.key, 3600);
+  res.json({ success: true, data: record });
+});
+
+export const updateHS100Selection = asyncHandler(async (req, res) => {
+  const admin = await isHS100SelectionAdmin(req);
+  const allowedDistricts = await getAllowedDistrictNames(req);
+  const sourceId = req.params.id;
+  const source = await Super100Selection.findById(sourceId).lean();
+  const existingVerified = source ? null : await HS100SelectionVerified.findById(sourceId);
+  const districtName = source?.districtName || existingVerified?.districtName;
+  if (!districtName || (!admin && !allowedDistricts.includes(districtName))) throw new ApiError(404, "Student not found in your accessible districts");
+  const update = {};
+  fields.forEach((key) => {
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, key)) {
+      update[key] = key === "placementDone"
+        ? ["true","1","yes","y"].includes(String(req.body[key]).toLowerCase())
+        : clean(req.body[key]);
+    }
+  });
+  if (update.districtName && !admin && !allowedDistricts.includes(update.districtName)) throw new ApiError(403, "You do not have access to the selected district");
+  let callPayload = req.body?.callingLog;
+  if (typeof callPayload === "string") {
+    try { callPayload = JSON.parse(callPayload); } catch { callPayload = null; }
+  }
+  const callEntry = callPayload && ["Connected", "Not Connected"].includes(callPayload.callingStatus)
+    ? {
+        callingStatus: callPayload.callingStatus,
+        callingSubStatus: clean(callPayload.callingSubStatus),
+        notes: clean(callPayload.notes),
+        calledBy: req.user._id,
+        calledAt: new Date(),
+      }
+    : null;
+  let uploadedPhoto = null;
+  if (req.file) {
+    const ext = (req.file.originalname || "").split(".").pop().toLowerCase().replace(/[^a-z0-9]/g, "") || "jpg";
+    uploadedPhoto = await uploadToSpaces({ file: req.file, folder: "hs100-selection-photos", fileName: `${crypto.randomUUID()}.${ext}` });
+  }
+  const removePhoto = ["true", "1"].includes(String(req.body?.removePhoto || "").toLowerCase());
+  if (existingVerified) {
+    if (uploadedPhoto) {
+      if (existingVerified.photo?.key) await deleteFromSpaces(existingVerified.photo.key);
+      existingVerified.photo = uploadedPhoto;
+    } else if (removePhoto && existingVerified.photo?.key) {
+      await deleteFromSpaces(existingVerified.photo.key);
+      existingVerified.photo = { key: "", url: "", fileName: "" };
+    }
+    Object.assign(existingVerified, update, { verifiedBy: req.user._id, updatedBy: req.user._id });
+    if (callEntry) {
+      existingVerified.callingLogs.push(callEntry);
+      existingVerified.callingStatus = callEntry.callingStatus;
+      existingVerified.callingSubStatus = callEntry.callingSubStatus;
+      existingVerified.callingNotes = callEntry.notes;
+    }
+    const saved = await existingVerified.save();
+    return res.json({ success: true, message: "HS100 selection updated in verified collection", data: saved });
+  }
+  // Do not pass source timestamps into $setOnInsert: Mongoose timestamps
+  // manages updatedAt itself, and MongoDB rejects the same path in two operators.
+  const {
+    _id: sourceDocumentId,
+    createdAt: sourceCreatedAt,
+    updatedAt: sourceUpdatedAt,
+    __v: sourceVersion,
+    ...sourceSnapshot
+  } = source;
+  const setFields = {
+    ...update,
+    verifiedBy: req.user._id,
+    updatedBy: req.user._id,
+    ...(callEntry ? {
+      callingStatus: callEntry.callingStatus,
+      callingSubStatus: callEntry.callingSubStatus,
+      callingNotes: callEntry.notes,
+    } : {}),
+    ...(uploadedPhoto ? { photo: uploadedPhoto } : {}),
+    ...(removePhoto ? { photo: { key: "", url: "", fileName: "" } } : {}),
+  };
+  // A source field must not appear in both $set and $setOnInsert.
+  // The form submits most editable fields in $set, so strip those keys from
+  // the insert snapshot to prevent MongoDB path-conflict errors (e.g. unqId).
+  const insertSnapshot = Object.fromEntries(
+    Object.entries(sourceSnapshot).filter(([key]) => !Object.prototype.hasOwnProperty.call(setFields, key))
+  );
+  const updateOperations = {
+    $set: setFields,
+    $setOnInsert: { ...insertSnapshot, sourceId: source._id },
+    ...(callEntry ? { $push: { callingLogs: callEntry } } : {}),
+  };
+  const saved = await HS100SelectionVerified.findOneAndUpdate(
+    { sourceId: source._id },
+    updateOperations,
+    { new: true, upsert: true, setDefaultsOnInsert: true }
+  );
+  res.json({ success: true, message: "HS100 selection saved to verified collection", data: saved });
 });

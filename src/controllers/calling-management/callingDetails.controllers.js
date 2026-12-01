@@ -1,5 +1,9 @@
 import mongoose from "mongoose";
 import XLSX from "xlsx";
+import crypto from "crypto";
+import { PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import spacesClient from "../../config/spaces.js";
 
 import { CallingDetails } from "../../models/calling-management/callingDetails.models.js";
 import { CallingType } from "../../models/calling-management/callingType.models.js";
@@ -369,19 +373,7 @@ const getCallingDetails = asyncHandler(async (req, res) => {
 
 
     if (calledDistrict) {
-        if (
-            !mongoose.Types.ObjectId.isValid(
-                calledDistrict
-            )
-        ) {
-            throw new ApiError(
-                400,
-                "Invalid calledDistrict"
-            );
-        }
-
-        query.calledDistrict =
-            calledDistrict;
+        query.calledDistrict = String(calledDistrict).trim();
     }
 
 
@@ -947,6 +939,76 @@ const updateCallingDetails = asyncHandler(async (req, res) => {
 });
 
 
+// Upload one configured calling attachment (PDF/JPG/JPEG/PNG, max 10 MB).
+const uploadCallingAttachment = asyncHandler(async (req, res) => {
+    const { callingDetailsId, slot } = req.params;
+    const slotNumber = Number(slot);
+    if (!mongoose.Types.ObjectId.isValid(callingDetailsId) || !Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 5) {
+        throw new ApiError(400, "Invalid calling detail or attachment slot");
+    }
+    if (!req.file) throw new ApiError(400, "Attachment file is required");
+    if (req.file.size > 10 * 1024 * 1024) throw new ApiError(400, "Attachment must be 10 MB or smaller");
+    const allowed = ["application/pdf", "image/jpeg", "image/jpg", "image/png"];
+    if (!allowed.includes(String(req.file.mimetype || "").toLowerCase())) {
+        throw new ApiError(400, "Only PDF, JPG, JPEG and PNG files are allowed");
+    }
+
+    const detail = await CallingDetails.findById(callingDetailsId);
+    if (!detail) throw new ApiError(404, "Calling details not found");
+    const config = detail.keyAttachments?.find((item) => Number(item.slot) === slotNumber);
+    if (!config?.label) throw new ApiError(400, "This attachment slot is not enabled for this calling record");
+
+    const extension = String(req.file.originalname || "").split(".").pop().toLowerCase();
+    const key = `calling-attachments/${callingDetailsId}/${slotNumber}/${crypto.randomUUID()}.${extension}`;
+    await spacesClient.send(new PutObjectCommand({
+        Bucket: process.env.SPACES_BUCKET,
+        Key: key,
+        Body: req.file.buffer,
+        ContentType: req.file.mimetype,
+        ContentLength: req.file.size,
+        ACL: "private",
+    }));
+
+    config.file = {
+        url: `${process.env.SPACES_ENDPOINT}/${process.env.SPACES_BUCKET}/${key}`,
+        publicId: key,
+        fileName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        uploadedAt: new Date(),
+    };
+    await detail.save();
+
+    const signedUrl = await getSignedUrl(spacesClient, new GetObjectCommand({
+        Bucket: process.env.SPACES_BUCKET,
+        Key: key,
+        ResponseContentDisposition: `inline; filename="${String(req.file.originalname).replace(/["\\\\]/g, "")}"`,
+    }), { expiresIn: 60 * 60 });
+    return res.status(200).json(new ApiResponse(200, {
+        slot: slotNumber, label: config.label, file: config.file, signedUrl,
+    }, "Calling attachment uploaded successfully"));
+});
+
+
+const getCallingAttachmentUrl = asyncHandler(async (req, res) => {
+    const { callingDetailsId, slot } = req.params;
+    const slotNumber = Number(slot);
+    if (!mongoose.Types.ObjectId.isValid(callingDetailsId) || !Number.isInteger(slotNumber) || slotNumber < 1 || slotNumber > 5) {
+        throw new ApiError(400, "Invalid calling detail or attachment slot");
+    }
+    const detail = await CallingDetails.findById(callingDetailsId).lean();
+    if (!detail) throw new ApiError(404, "Calling details not found");
+    const config = detail.keyAttachments?.find((item) => Number(item.slot) === slotNumber);
+    if (!config?.label) throw new ApiError(404, "Attachment slot is not enabled");
+    if (!config.file?.publicId) throw new ApiError(404, "No attachment uploaded");
+    const signedUrl = await getSignedUrl(spacesClient, new GetObjectCommand({
+        Bucket: process.env.SPACES_BUCKET,
+        Key: config.file.publicId,
+        ResponseContentDisposition: `inline; filename="${String(config.file.fileName || "attachment").replace(/["\\\\]/g, "")}"`,
+    }), { expiresIn: 60 * 60 });
+    return res.status(200).json(new ApiResponse(200, { signedUrl, label: config.label, file: config.file }, "Attachment URL generated"));
+});
+
+
 // Delete Calling Details
 const deleteCallingDetails = asyncHandler(async (req, res) => {
     const {
@@ -1038,6 +1100,9 @@ const downloadCallingDetailsTemplate = asyncHandler(
             ...Array.from({ length: 10 }, (_, index) => [
                 `Key${index + 1}`, `KeyValue${index + 1}`,
             ]).flat(),
+            ...Array.from({ length: 5 }, (_, index) => [
+                `keyAttachementValue${index + 1}`, `keyAttachement${index + 1}`,
+            ]).flat(),
         ];
 
         // Two instructional examples; upload skips rows whose uniqueDataId starts with Example:
@@ -1049,6 +1114,7 @@ const downloadCallingDetailsTemplate = asyncHandler(
             "Father", "Example: Father name", "District", "Example: Gurugram",
             "Block", "Example: Sohna", "Center", "Example: Government School",
             "Class", "Example: Class 10", "", "", "", "", "", "", "", "", "", "",
+            "Upload Aadhaar Card", "", "Upload Parent Photo", "", "", "", "", "", "", "",
         ];
         const exampleRowTwo = [
             callingType._id.toString(), "Example: Parent calling", "Example: RECORD-002",
@@ -1058,6 +1124,7 @@ const downloadCallingDetailsTemplate = asyncHandler(
             "Student", "Example: Student name", "Program", "Example: Mission Buniyaad",
             "District", "Example: Faridabad", "School", "Example: Government School",
             "", "", "", "", "", "", "", "", "", "", "", "",
+            "", "", "", "", "", "", "", "", "", "",
         ];
 
         const worksheet =
@@ -1531,12 +1598,24 @@ const bulkUploadCallingDetails = asyncHandler(
                 return key && value ? { key, value } : null;
             }).filter(Boolean);
 
+            // Attachment labels are optional. A blank/null label disables that slot.
+            const keyAttachments = Array.from({ length: 5 }, (_, index) => {
+                const slot = index + 1;
+                const rawLabel = row[`keyAttachementValue${slot}`]
+                    ?? row[`KeyAttachementValue${slot}`]
+                    ?? row[`KeyAttachmentValue${slot}`]
+                    ?? "";
+                const label = String(rawLabel ?? "").trim();
+                return label ? { slot, label, file: null } : null;
+            }).filter(Boolean);
+
             callingDetailsData.push({
                 callingTypeId:
                     callingType._id,
 
                 uniqueDataId,
                 keyValuePairs,
+                keyAttachments,
 
                 enrollmentId:
                     enrollmentId
@@ -2131,6 +2210,22 @@ const exportCallingDetails = asyncHandler(
         }
 
 
+        // Create one-hour signed links for private calling attachments before XLSX generation.
+        const attachmentLinksById = new Map();
+        await Promise.all(callingDetails.map(async (detail) => {
+            const links = {};
+            for (const attachment of (detail.keyAttachments || [])) {
+                if (!attachment?.label || !attachment.file?.publicId) continue;
+                const signedUrl = await getSignedUrl(spacesClient, new GetObjectCommand({
+                    Bucket: process.env.SPACES_BUCKET,
+                    Key: attachment.file.publicId,
+                    ResponseContentDisposition: `inline; filename="${String(attachment.file.fileName || "attachment").replace(/["\\\\]/g, "")}"`,
+                }), { expiresIn: 7 * 24 * 60 * 60 });
+                links[attachment.slot] = { label: attachment.label, url: signedUrl };
+            }
+            attachmentLinksById.set(String(detail._id), links);
+        }));
+
         // ============================================================
         // PREPARE XLSX DATA
         // ============================================================
@@ -2287,6 +2382,15 @@ const exportCallingDetails = asyncHandler(
                             }).flat()
                         ),
 
+                        ...Object.fromEntries(Array.from({ length: 5 }, (_, index) => {
+                            const slot = index + 1;
+                            const attachment = attachmentLinksById.get(String(callingDetail._id))?.[slot];
+                            return [
+                                [`keyAttachementValue${slot}`, attachment?.label || callingDetail.keyAttachments?.find((item) => Number(item.slot) === slot)?.label || ""],
+                                [`keyAttachement${slot}`, attachment?.url || ""],
+                            ];
+                        }).flat()),
+
                         "Additional Info":
                             callingDetail
                                 .additionalInfo ??
@@ -2327,6 +2431,24 @@ const exportCallingDetails = asyncHandler(
             XLSX.utils.json_to_sheet(
                 exportData
             );
+
+        // Make attachment URLs actual Excel hyperlinks (not just plain text).
+        for (let rowIndex = 0; rowIndex < exportData.length; rowIndex++) {
+            for (let slot = 1; slot <= 5; slot++) {
+                const columnName = `keyAttachement${slot}`;
+                const url = exportData[rowIndex][columnName];
+                if (!url) continue;
+                const columnIndex = Object.keys(exportData[0]).indexOf(columnName);
+                if (columnIndex < 0) continue;
+                const cellAddress = XLSX.utils.encode_cell({ r: rowIndex + 1, c: columnIndex });
+                if (worksheet[cellAddress]) {
+                    worksheet[cellAddress].l = {
+                        Target: url,
+                        Tooltip: exportData[rowIndex][`keyAttachementValue${slot}`] || "Open attachment",
+                    };
+                }
+            }
+        }
 
 
         // ============================================================
@@ -3404,6 +3526,8 @@ export {
    
     getAbsenteeCallingStudents,
     saveAbsenteeCalling,
+    getCallingAttachmentUrl,
+    uploadCallingAttachment,
 };
     
     

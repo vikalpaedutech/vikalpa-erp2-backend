@@ -14,10 +14,12 @@ import {
     
     getAbsenteeCallingStudents,
     saveAbsenteeCalling,
+    getCallingAttachmentUrl,
+    uploadCallingAttachment,
 } from "../../controllers/calling-management/callingDetails.controllers.js";
 
 import { verifyJWT } from "../../middlewares/auth.middlewares.js";
-import { uploadSpreadsheet } from "../../middlewares/upload.middlewares.js";
+import { uploadSpreadsheet, uploadCenterWiseAttendanceFile } from "../../middlewares/upload.middlewares.js";
 
 
 const router = Router();
@@ -85,6 +87,17 @@ router
         uploadSpreadsheet.single("file"),
         bulkUploadCallingDetails
     );
+
+
+// ============================================================
+// CALLING ATTACHMENT UPLOAD
+// ============================================================
+router.get("/:callingDetailsId/attachments/:slot/url", getCallingAttachmentUrl);
+router.post(
+    "/:callingDetailsId/attachments/:slot",
+    uploadCenterWiseAttendanceFile.single("file"),
+    uploadCallingAttachment
+);
 
 
 // ============================================================

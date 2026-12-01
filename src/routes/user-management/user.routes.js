@@ -11,14 +11,34 @@ import {
 } from "../../controllers/user-management/user.controllers.js";
 
 import { verifyJWT } from "../../middlewares/auth.middlewares.js";
+import { requirePermission } from "../../middlewares/permission.middlewares.js";
 import {
   bulkOnboardUsers,
   downloadBulkUserOnboardingTemplate,
   downloadBulkUserOnboardingRequirements,
 } from "../../controllers/user-management/bulkUserOnboarding.controllers.js";
-import { uploadSpreadsheet } from "../../middlewares/upload.middlewares.js";
+import { uploadSpreadsheet, uploadOnboardingDocuments } from "../../middlewares/upload.middlewares.js";
+import {
+  getOnboardingOptions,
+  sendOnboardingInvitation,
+  getOnboardingInvitation,
+  completeOnboarding,
+  getEmployeeOnboardingList,
+  deleteOnboardingEmployee,
+} from "../../controllers/user-management/onboarding.controllers.js";
 
 const router = Router();
+
+// Keep exact/static onboarding routes before the dynamic /onboarding/:token route.
+// Otherwise "employees" is interpreted as an invitation token and the list never loads.
+router.get("/onboarding/options", verifyJWT, requirePermission("user.manage"), getOnboardingOptions);
+router.get("/onboarding/employees", verifyJWT, requirePermission("user.manage"), getEmployeeOnboardingList);
+router.delete("/onboarding/employees/:userId", verifyJWT, requirePermission("user.manage"), deleteOnboardingEmployee);
+router.post("/onboarding/invitations", verifyJWT, requirePermission("user.manage"), sendOnboardingInvitation);
+
+// Public endpoints used by invitees from their email invitation.
+router.get("/onboarding/:token", getOnboardingInvitation);
+router.post("/onboarding/:token/complete", uploadOnboardingDocuments.array("documents", 8), completeOnboarding);
 
 router.use(verifyJWT);
 

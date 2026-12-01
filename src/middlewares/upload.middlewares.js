@@ -204,3 +204,16 @@ export const uploadSpreadsheet = multer({
     files: 1,
   },
 });
+
+// Employee onboarding documents: Aadhaar/PAN and supporting certificates.
+export const uploadOnboardingDocuments = multer({
+  storage,
+  fileFilter: (req, file, cb) => {
+    const allowed = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
+    if (!allowed.includes(String(file.mimetype || "").toLowerCase())) {
+      return cb(new Error("Only PDF, JPG, PNG and WEBP documents are allowed."), false);
+    }
+    cb(null, true);
+  },
+  limits: { fileSize: 1 * 1024 * 1024, files: 8 },
+});

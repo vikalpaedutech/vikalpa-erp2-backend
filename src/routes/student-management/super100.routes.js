@@ -1,0 +1,17 @@
+import { Router } from "express";
+import multer from "multer";
+import { verifyJWT } from "../../middlewares/auth.middlewares.js";
+import { requirePermission } from "../../middlewares/permission.middlewares.js";
+import { createSuper100Selection,listSuper100Selections,getSuper100Selection,updateSuper100Selection,deactivateSuper100Selection,downloadSuper100Template,bulkUploadSuper100,exportSuper100Selections } from "../../controllers/student-management/super100.controllers.js";
+const router=Router();
+const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024}});
+router.use(verifyJWT);
+router.get("/export",requirePermission("super100.view"),exportSuper100Selections);
+router.get("/template",requirePermission("super100.view"),downloadSuper100Template);
+router.get("/",requirePermission("super100.view"),listSuper100Selections);
+router.post("/",requirePermission("super100.create"),createSuper100Selection);
+router.post("/bulk-upload",requirePermission("super100.create"),upload.single("file"),bulkUploadSuper100);
+router.get("/:id",requirePermission("super100.view"),getSuper100Selection);
+router.patch("/:id",requirePermission("super100.update"),updateSuper100Selection);
+router.patch("/:id/deactivate",requirePermission("super100.delete"),deactivateSuper100Selection);
+export default router;

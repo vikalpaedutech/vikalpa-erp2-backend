@@ -37,6 +37,23 @@ const callingDetailsSchema = new Schema(
       default: [],
     },
 
+    // Optional attachment slots configured by KeyAttachementValue1-5 in bulk upload.
+    // A blank label means that no attachment is requested for that slot.
+    keyAttachments: {
+      type: [{
+        slot: { type: Number, min: 1, max: 5 },
+        label: { type: String, trim: true },
+        file: {
+          url: { type: String, default: null },
+          publicId: { type: String, default: null },
+          fileName: { type: String, default: null },
+          mimeType: { type: String, default: null },
+          uploadedAt: { type: Date, default: null },
+        },
+      }],
+      default: [],
+    },
+
     calledDistrict: {
     type: String,
     trim: true,

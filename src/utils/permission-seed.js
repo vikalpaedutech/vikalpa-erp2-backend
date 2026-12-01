@@ -1,6 +1,7 @@
 import { Permission } from "../models/permissions-management/permissions.models.js";
 
 const definitions = [
+  ["Calling Dashboard View","calling.dashboard.view","calling_dashboard","view"],
   ["Employee Profile View","hr.employee.view","hr_management","employee_view"],
   ["Bulk Attendance","attendance.bulk.manage","hr_management","bulk_attendance"],
   ["Attendance Export","attendance.export","hr_management","attendance_export"],
@@ -54,6 +55,10 @@ const definitions = [
   ["Gamification All Dashboard View","gamification.all-dashboard.view","gamification_all_dashboard","view"],
   ["Gamification All Dashboard Export","gamification.all-dashboard.export","gamification_all_dashboard","export"],
   ["Mark Attendance","attendance.view","attendance","view"],["My Attendance & Report","attendance.report.view","attendance_report","view"],["Leave Dashboard View","leave.dashboard.view","leave_dashboard","view"],["Leave Apply","leave.apply","leave","apply"],["Leave My View","leave.my.view","leave_my","view"],["Leave Approval View","leave.approval.view","leave_approval","view"],
+  ["Super 100 View","super100.view","super100","view"],
+  ["Super 100 Create","super100.create","super100","create"],
+  ["Super 100 Update","super100.update","super100","update"],
+  ["Super 100 Deactivate","super100.delete","super100","delete"],
 ];
 
 const descriptions = {

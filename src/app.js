@@ -76,6 +76,7 @@ import userAccessRouter from "./routes/user-management/userAccess.routes.js";
 import userRouter from "./routes/user-management/user.routes.js";
 
 import studentRouter from "./routes/student-management/student.routes.js";
+import super100Router from "./routes/student-management/super100.routes.js";
 import studentAttendanceRouter from "./routes/student-management/studentAttendance.routes.js";
 import studentResourcesRouter from "./routes/student-management/studentResources.routes.js";
 import studentApprovalRouter from "./routes/student-management/studentApproval.routes.js";
@@ -224,6 +225,8 @@ app.use(
     "/api/v1/student-management/students",
     studentRouter
 );
+
+app.use("/api/v1/student-management/super100", super100Router);
 
 app.use("/api/v1/student-management/resources", studentResourcesRouter);
 

@@ -63,8 +63,8 @@ const sendEmail = async (options) => {
 
 
     } catch (error) {
-        console.error("Email service failed silently. Make sure that you have provided your MAILTRAP credentials in the .env file")
-        console.error("Error: ", error)
+        console.error("Email service failed. Check the configured Gmail SMTP credentials.", error);
+        throw new Error("Unable to send email. Please check the email service configuration.");
     }
 }
 
@@ -90,6 +90,18 @@ const emailVerificationMailgenContent = (userName, verificationUrl)=>{
 
 
 
+const onboardingInvitationMailgenContent = (userName, invitationUrl) => ({
+    body: {
+        name: userName || "there",
+        intro: "You have been invited to complete your employee onboarding with Vikalpa Foundation Trust.",
+        action: {
+            instructions: "Open the secure link below to provide your details and set your account password.",
+            button: { color: "#3157D5", text: "Complete Onboarding", link: invitationUrl }
+        },
+        outro: "This invitation link expires in 7 days. If you were not expecting this invitation, please contact HR."
+    }
+});
+
 const forgotPasswordMailgenContent = (userName, passwordResetUrl)=>{
 
     return({
@@ -113,5 +125,6 @@ const forgotPasswordMailgenContent = (userName, passwordResetUrl)=>{
 export {
     emailVerificationMailgenContent,
     forgotPasswordMailgenContent,
+    onboardingInvitationMailgenContent,
     sendEmail
 }

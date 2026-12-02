@@ -159,6 +159,12 @@ const isHS100SelectionAdmin = async (req) => {
 };
 
 const normalizeDistrictKey = (value) => clean(value).toLocaleLowerCase();
+const hasAllowedDistrict = (allowedDistricts = [], districtName) => {
+  const districtKey = normalizeDistrictKey(districtName);
+  return Boolean(districtKey) && allowedDistricts.some(
+    (allowedName) => normalizeDistrictKey(allowedName) === districtKey
+  );
+};
 
 const uniqueDistrictNames = (names) => {
   const seen = new Set();
@@ -367,7 +373,7 @@ export const createHS100Selection = asyncHandler(async (req, res) => {
   const admin = await isHS100SelectionAdmin(req);
   const allowedDistricts = await getAllowedDistrictNames(req);
   const data = normalize(req.body || {});
-  if (!admin && data.districtName && !allowedDistricts.includes(data.districtName)) throw new ApiError(403, "You do not have access to this district");
+  if (!admin && data.districtName && !hasAllowedDistrict(allowedDistricts, data.districtName)) throw new ApiError(403, "You do not have access to this district");
 
   // Unique ID is generated on the server; ignore any value sent by the client.
   const baseUniqueId = buildHS100UniqueId(data.student, data.father);
@@ -397,7 +403,7 @@ export const getHS100Selection = asyncHandler(async (req, res) => {
   const record = source ? { ...source, ...(verified || {}), _id: source._id, sourceId: source._id } : added;
   if (!record) throw new ApiError(404, "HS100 selection not found");
   const allowed = await getAllowedDistrictNames(req);
-  if (!(await isHS100SelectionAdmin(req)) && !allowed.includes(record.districtName)) throw new ApiError(403, "You do not have access to this student");
+  if (!(await isHS100SelectionAdmin(req)) && !hasAllowedDistrict(allowed, record.districtName)) throw new ApiError(403, "You do not have access to this student");
   if (record.photo?.key) record.photo.previewUrl = await getSignedUrlForSpacesKey(record.photo.key, 3600);
   res.json({ success: true, data: record });
 });
@@ -409,7 +415,7 @@ export const updateHS100Selection = asyncHandler(async (req, res) => {
   const source = await Super100Selection.findById(sourceId).lean();
   const existingVerified = source ? null : await HS100SelectionVerified.findById(sourceId);
   const districtName = source?.districtName || existingVerified?.districtName;
-  if (!districtName || (!admin && !allowedDistricts.includes(districtName))) throw new ApiError(404, "Student not found in your accessible districts");
+  if (!districtName || (!admin && !hasAllowedDistrict(allowedDistricts, districtName))) throw new ApiError(404, "Student not found in your accessible districts");
   const update = {};
   fields.forEach((key) => {
     if (Object.prototype.hasOwnProperty.call(req.body || {}, key)) {
@@ -418,7 +424,7 @@ export const updateHS100Selection = asyncHandler(async (req, res) => {
         : clean(req.body[key]);
     }
   });
-  if (update.districtName && !admin && !allowedDistricts.includes(update.districtName)) throw new ApiError(403, "You do not have access to the selected district");
+  if (update.districtName && !admin && !hasAllowedDistrict(allowedDistricts, update.districtName)) throw new ApiError(403, "You do not have access to the selected district");
   let callPayload = req.body?.callingLog;
   if (typeof callPayload === "string") {
     try { callPayload = JSON.parse(callPayload); } catch { callPayload = null; }

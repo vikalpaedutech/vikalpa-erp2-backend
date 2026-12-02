@@ -158,26 +158,29 @@ const isHS100SelectionAdmin = async (req) => {
   });
 };
 
+const normalizeDistrictKey = (value) => clean(value).toLocaleLowerCase();
+
+const uniqueDistrictNames = (names) => {
+  const seen = new Set();
+  return names.reduce((result, value) => {
+    const name = clean(value);
+    const key = normalizeDistrictKey(name);
+    if (name && !seen.has(key)) {
+      seen.add(key);
+      result.push(name);
+    }
+    return result;
+  }, []);
+};
+
 const getAllowedDistrictNames = async (req) => {
   if (await isHS100SelectionAdmin(req)) {
-    // Use district names present in the student datasets too; this avoids
-    // hiding all students when the District master is incomplete/out of sync.
-    const [master, source, verified] = await Promise.all([
-      District.distinct("districtName"),
-      Super100Selection.distinct("districtName"),
-      HS100SelectionVerified.distinct("districtName"),
-    ]);
-    return [...new Set([...master, ...source, ...verified].map(clean).filter(Boolean))];
+    return uniqueDistrictNames(await District.distinct("districtName"));
   }
 
   const access = await UserRegionAccess.find({ userId: req.user._id }).lean();
   if (access.some((a) => a.scope === "global")) {
-    const [master, source, verified] = await Promise.all([
-      District.distinct("districtName"),
-      Super100Selection.distinct("districtName"),
-      HS100SelectionVerified.distinct("districtName"),
-    ]);
-    return [...new Set([...master, ...source, ...verified].map(clean).filter(Boolean))];
+    return uniqueDistrictNames(await District.distinct("districtName"));
   }
 
   const districtIds = access.filter((a) => a.scope === "district" && a.districtId).map((a) => a.districtId);
@@ -192,8 +195,13 @@ const getAllowedDistrictNames = async (req) => {
     districtIds.push(...centers.map((c) => c.districtId));
   }
   if (!districtIds.length) return [];
-  return (await District.find({ _id: { $in: districtIds } }).distinct("districtName")).filter(Boolean);
+  return uniqueDistrictNames(
+    await District.find({ _id: { $in: districtIds } }).distinct("districtName")
+  );
 };
+
+const districtNameRegexes = (districtNames = []) => uniqueDistrictNames(districtNames)
+  .map((name) => new RegExp(`^${name.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}$`, "i"));
 
 export const listHS100SelectionDistricts = asyncHandler(async (req, res) => {
   const districts = await getAllowedDistrictNames(req);
@@ -205,7 +213,7 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
   const admin = await isHS100SelectionAdmin(req);
   const allowedDistricts = await getAllowedDistrictNames(req);
-  const sourceScope = admin ? {} : { districtName: { $in: allowedDistricts } };
+  const sourceScope = admin ? {} : { districtName: { $in: districtNameRegexes(allowedDistricts) } };
 
   // Fetch source students first, then overlay verified records. The verified
   // document is authoritative for every field that has been edited.
@@ -233,7 +241,10 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
   ];
 
   // Enforce region access against the effective (verified) district.
-  if (!admin) merged = merged.filter((r) => allowedDistricts.includes(clean(r.districtName)));
+  if (!admin) {
+    const allowedDistrictKeys = new Set(allowedDistricts.map(normalizeDistrictKey));
+    merged = merged.filter((r) => allowedDistrictKeys.has(normalizeDistrictKey(r.districtName)));
+  }
 
   // Summary is based on the complete accessible dataset, independent of filters.
   const summary = {
@@ -249,7 +260,7 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
   // Apply filters after merging so changed verified values are used for
   // district, college type and search as well as for the displayed card.
   const selectedDistrict = clean(req.query.district);
-  if (selectedDistrict) merged = merged.filter((r) => clean(r.districtName) === selectedDistrict);
+  if (selectedDistrict) merged = merged.filter((r) => normalizeDistrictKey(r.districtName) === normalizeDistrictKey(selectedDistrict));
   const selectedCollegeType = clean(req.query.collegeType);
   if (selectedCollegeType) merged = merged.filter((r) => clean(r.collegeType) === selectedCollegeType);
   const selectedBatch = clean(req.query.batch);
@@ -286,7 +297,7 @@ export const listHS100Selections = asyncHandler(async (req, res) => {
 export const exportHS100Selections = asyncHandler(async (req, res) => {
   const admin = await isHS100SelectionAdmin(req);
   const allowedDistricts = await getAllowedDistrictNames(req);
-  const sourceScope = admin ? {} : { districtName: { $in: allowedDistricts } };
+  const sourceScope = admin ? {} : { districtName: { $in: districtNameRegexes(allowedDistricts) } };
   const source = await Super100Selection.find(sourceScope).lean();
   const ids = source.map((r) => r._id);
   const [overrides, added] = await Promise.all([
@@ -295,13 +306,18 @@ export const exportHS100Selections = asyncHandler(async (req, res) => {
   ]);
   const bySource = new Map(overrides.map((r) => [String(r.sourceId), r]));
   let rows = [...source.map((r) => ({ ...r, ...(bySource.get(String(r._id)) || {}), _id: r._id })), ...added];
-  if (!admin) rows = rows.filter((r) => allowedDistricts.includes(clean(r.districtName)));
+  if (!admin) {
+    const allowedDistrictKeys = new Set(allowedDistricts.map(normalizeDistrictKey));
+    rows = rows.filter((r) => allowedDistrictKeys.has(normalizeDistrictKey(r.districtName)));
+  }
   const filters = ["district", "batch", "admissionYear", "collegeType"];
   for (const key of filters) {
     const value = clean(req.query[key]);
     if (value) {
       const field = key === "district" ? "districtName" : key;
-      rows = rows.filter((r) => clean(r[field]) === value);
+      rows = rows.filter((r) => key === "district"
+        ? normalizeDistrictKey(r[field]) === normalizeDistrictKey(value)
+        : clean(r[field]) === value);
     }
   }
   const search = clean(req.query.search);

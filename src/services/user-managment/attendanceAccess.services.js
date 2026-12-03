@@ -1,115 +1,29 @@
 import { UserRole } from "../../models/user-management/userRole.models.js";
-import { Role } from "../../models/permissions-management/role.models.js";
 import { UserRegionAccess } from "../../models/user-management/userRegionAccess.models.js";
 import { UserAttendance } from "../../models/user-management/userAttendance.models.js";
+import { UserDesignation } from "../../models/user-management/userDesignation.models.js";
+import { UserAttendanceAccess } from "../../models/user-management/userAttendanceAccess.models.js";
 
 import { Block } from "../../models/region-management/block.models.js";
 import { Center } from "../../models/region-management/center.models.js";
 
-import {
-  ATTENDANCE_ACCESS_HIERARCHY,
-} from "../../utils/attendanceAccess.constants.js";
-
 // ============================================================
-// NORMALIZE ROLE CODE
+// GET ALLOWED ATTENDANCE TARGET DESIGNATIONS
 // ============================================================
 
-const normalizeRoleCode = (roleCode = "") => {
-  return String(roleCode).trim().toLowerCase();
+export const getAllowedAttendanceTargetDesignations = async (viewerId, accessType = "User Attendance") => {
+  const [viewerMappings, userRules] = await Promise.all([
+    UserDesignation.find({ userId: viewerId, isActive: true }).select("designationId").lean(),
+    UserAttendanceAccess.find({ accessType, accessMode: "User Wise", userId: viewerId }).select("allowedDesignationIds").lean(),
+  ]);
+  const viewerDesignationIds = viewerMappings.map((item) => String(item.designationId));
+  const designationRules = viewerDesignationIds.length
+    ? await UserAttendanceAccess.find({ accessType, accessMode: "Designation Wise", designationId: { $in: viewerDesignationIds } }).select("allowedDesignationIds").lean()
+    : [];
+  const effectiveRules = userRules.length ? userRules : designationRules;
+  return [...new Set(effectiveRules.flatMap((rule) => (rule.allowedDesignationIds || []).map(String)))];
 };
 
-// ============================================================
-// GET ALLOWED ATTENDANCE TARGET ROLE CODES
-// ============================================================
-
-export const getAllowedAttendanceTargetRoles = async (
-  viewerId
-) => {
-
-
-  // ----------------------------------------------------------
-  // GET VIEWER ROLE MAPPINGS
-  // ----------------------------------------------------------
-
-  const viewerRoles =
-    await UserRole.find({
-      userId: viewerId,
-      isActive: true,
-    })
-      .populate({
-        path: "roleId",
-        select:
-          "roleName roleCode isActive",
-      })
-      .lean();
-
-
-
-
-  if (!viewerRoles.length) {
-
-    return [];
-  }
-
-  // ----------------------------------------------------------
-  // BUILD ALLOWED TARGET ROLE CODES
-  // ----------------------------------------------------------
-
-  const allowedRoles = new Set();
-
-  for (
-    const userRole of viewerRoles
-  ) {
-
-
-    if (!userRole.roleId) {
-
-      continue;
-    }
-
-    if (
-      !userRole.roleId.isActive
-    ) {
-
-      continue;
-    }
-
-    const viewerRoleCode =
-      normalizeRoleCode(
-        userRole.roleId.roleCode
-      );
-
-
-    const targetRoles =
-      ATTENDANCE_ACCESS_HIERARCHY[
-        viewerRoleCode
-      ] || [];
-
-
-    for (
-      const targetRole of targetRoles
-    ) {
-      const normalizedTargetRole =
-        normalizeRoleCode(
-          targetRole
-        );
-
-      allowedRoles.add(
-        normalizedTargetRole
-      );
-    }
-  }
-
-  const finalAllowedRoles = [
-    ...allowedRoles,
-  ];
-
-
-
-  return finalAllowedRoles;
-};
-
-// ============================================================
 // GET VIEWER REGION ACCESS
 // ============================================================
 
@@ -521,362 +435,57 @@ const isTargetRegionAccessible = (
 // GET ACCESSIBLE ATTENDANCE USERS
 // ============================================================
 
-export const getAccessibleAttendanceUsers = async ({
-  viewerId,
-}) => {
+export const getAccessibleAttendanceUsers = async ({ viewerId }) => {
+  const allowedDesignationIds = await getAllowedAttendanceTargetDesignations(viewerId, "User Attendance");
+  if (!allowedDesignationIds.length) return [];
 
+  const viewerRegionAccess = await getViewerRegionAccess(viewerId);
+  if (!viewerRegionAccess.length) return [];
+  const viewerRegionHierarchy = await buildViewerRegionHierarchy(viewerRegionAccess);
 
-  // ==========================================================
-  // 1. GET TARGET ROLE CODES
-  // ==========================================================
+  const targetUserDesignations = await UserDesignation.find({
+    designationId: { $in: allowedDesignationIds }, isActive: true,
+  }).select("userId designationId").lean();
+  const targetUserIds = [...new Set(targetUserDesignations.map((item) => String(item.userId)))];
+  if (!targetUserIds.length) return [];
 
-  const allowedTargetRoleCodes =
-    await getAllowedAttendanceTargetRoles(
-      viewerId
-    );
+  const [targetRegionAccess, targetUserRoles] = await Promise.all([
+    UserRegionAccess.find({ userId: { $in: targetUserIds } })
+      .populate({ path: "userId", select: "userId name email isActive" })
+      .populate({ path: "districtId", select: "districtId districtName" })
+      .populate({ path: "blockId", select: "blockId blockName districtId", populate: { path: "districtId", select: "districtId districtName" } })
+      .populate({ path: "centerId", select: "centerCode centerName districtId blockId", populate: [
+        { path: "districtId", select: "districtId districtName" },
+        { path: "blockId", select: "blockId blockName districtId", populate: { path: "districtId", select: "districtId districtName" } },
+      ] }).lean(),
+    UserRole.find({ userId: { $in: targetUserIds }, isActive: true })
+      .populate({ path: "roleId", select: "roleName roleCode isActive" }).lean(),
+  ]);
 
-
-  if (
-    !allowedTargetRoleCodes.length
-  ) {
-
-    return [];
+  const roleByUser = new Map();
+  for (const mapping of targetUserRoles) {
+    const mappedUserId = String(mapping.userId?._id || mapping.userId || "");
+    if (mapping.roleId?.isActive && mappedUserId && !roleByUser.has(mappedUserId)) roleByUser.set(mappedUserId, mapping.roleId);
   }
-
-  // ==========================================================
-  // 2. GET VIEWER REGION ACCESS
-  // ==========================================================
-
-  const viewerRegionAccess =
-    await getViewerRegionAccess(
-      viewerId
-    );
-
-  if (
-    !viewerRegionAccess.length
-  ) {
-
-    return [];
-  }
-
-  // ==========================================================
-  // 3. BUILD REGION HIERARCHY
-  // ==========================================================
-
-  const viewerRegionHierarchy =
-    await buildViewerRegionHierarchy(
-      viewerRegionAccess
-    );
-
-  // ==========================================================
-  // 4. GET ACTIVE ROLES
-  // ==========================================================
-
-  const targetRoles =
-    await Role.find({
-      isActive: true,
-    })
-      .select(
-        "_id roleName roleCode isActive"
-      )
-      .lean();
-
-
-
-
-  // ==========================================================
-  // 5. MATCH TARGET ROLES BY ROLE CODE
-  // ==========================================================
-
-  const matchedTargetRoles =
-    targetRoles.filter(
-      (role) =>
-        allowedTargetRoleCodes.includes(
-          normalizeRoleCode(
-            role.roleCode
-          )
-        )
-    );
-
-
-
-
-  if (
-    !matchedTargetRoles.length
-  ) {
-
-    return [];
-  }
-
-  // ==========================================================
-  // 6. TARGET ROLE IDS
-  // ==========================================================
-
-  const targetRoleIds =
-    matchedTargetRoles.map(
-      (role) => role._id
-    );
-
-
-  // ==========================================================
-  // 7. GET USERS HAVING TARGET ROLES
-  // ==========================================================
-
-  const targetUserRoles =
-    await UserRole.find({
-      roleId: {
-        $in: targetRoleIds,
-      },
-
-      isActive: true,
-    })
-      .select(
-        "userId roleId isActive"
-      )
-      .lean();
-
-
-
-
-  if (
-    !targetUserRoles.length
-  ) {
-
-    return [];
-  }
-
-  // ==========================================================
-  // 8. UNIQUE TARGET USER IDS
-  // ==========================================================
-
-  const targetUserIds = [
-    ...new Set(
-      targetUserRoles.map(
-        (item) =>
-          String(
-            item.userId
-          )
-      )
-    ),
-  ];
-
-
-
-
-  // ==========================================================
-  // 9. TARGET USERS REGION ACCESS
-  // ==========================================================
-
-  const targetRegionAccess =
-    await UserRegionAccess.find({
-      userId: {
-        $in: targetUserIds,
-      },
-    })
-      .populate({
-        path: "userId",
-        select:
-          "userId name email isActive",
-      })
-      .populate({
-        path: "districtId",
-        select:
-          "districtId districtName",
-      })
-      .populate({
-        path: "blockId",
-        select:
-          "blockId blockName",
-      })
-      .populate({
-        path: "centerId",
-        select:
-          "centerCode centerName",
-      })
-      .lean();
-
-
-
-
-  if (
-    !targetRegionAccess.length
-  ) {
-
-    return [];
-  }
-
-  // ==========================================================
-  // 10. BUILD UNIQUE ACCESSIBLE USERS
-  // ==========================================================
 
   const usersMap = new Map();
-
-  for (
-    const regionAccess of targetRegionAccess
-  ) {
-
-
-
-    // --------------------------------------------------------
-    // USER EXISTS
-    // --------------------------------------------------------
-
-    if (
-      !regionAccess.userId
-    ) {
-
-      continue;
-    }
-
-    // --------------------------------------------------------
-    // USER ACTIVE
-    // --------------------------------------------------------
-
-    if (
-      !regionAccess.userId.isActive
-    ) {
-
-      continue;
-    }
-
-    // --------------------------------------------------------
-    // REGION ACCESS CHECK
-    // --------------------------------------------------------
-
-    const regionAccessible =
-      isTargetRegionAccessible(
-        regionAccess,
-        viewerRegionHierarchy
-      );
-
-
-    if (
-      !regionAccessible
-    ) {
-
-      continue;
-    }
-
-    // --------------------------------------------------------
-    // USER ID
-    // --------------------------------------------------------
-
-    const userId =
-      String(
-        regionAccess.userId._id
-      );
-
-    // --------------------------------------------------------
-    // DUPLICATE CHECK
-    // --------------------------------------------------------
-
-    if (
-      usersMap.has(userId)
-    ) {
-
-      continue;
-    }
-
-    // --------------------------------------------------------
-    // FIND USER ROLE
-    // --------------------------------------------------------
-
-    const userRoles =
-      targetUserRoles.filter(
-        (item) =>
-          String(
-            item.userId
-          ) === userId
-      );
-
-
-    const matchedRole =
-      userRoles
-        .map((item) =>
-          matchedTargetRoles.find(
-            (role) =>
-              String(
-                role._id
-              ) ===
-              String(
-                item.roleId
-              )
-          )
-        )
-        .find(Boolean);
-
-
-    // --------------------------------------------------------
-    // BUILD ACCESSIBLE USER
-    // --------------------------------------------------------
-
-    const accessibleUser = {
-      userId:
-        regionAccess.userId._id,
-
-      employeeId:
-        regionAccess.userId.userId,
-
-      name:
-        regionAccess.userId.name,
-
-      email:
-        regionAccess.userId.email,
-
-      role: matchedRole
-        ? {
-            _id:
-              matchedRole._id,
-
-            roleName:
-              matchedRole.roleName,
-
-            roleCode:
-              matchedRole.roleCode,
-          }
-        : null,
-
-      regionAccess: {
-        scope:
-          regionAccess.scope,
-
-        district:
-          regionAccess.districtId,
-
-        block:
-          regionAccess.blockId,
-
-        center:
-          regionAccess.centerId,
-      },
-    };
-
-    usersMap.set(
-      userId,
-      accessibleUser
-    );
-
-
+  for (const regionAccess of targetRegionAccess) {
+    const user = regionAccess.userId;
+    if (!user || !user.isActive || !isTargetRegionAccessible(regionAccess, viewerRegionHierarchy)) continue;
+    const userId = String(user._id);
+    if (usersMap.has(userId)) continue;
+    const role = roleByUser.get(userId);
+    const district = regionAccess.districtId || regionAccess.blockId?.districtId || regionAccess.centerId?.districtId || null;
+    const block = regionAccess.blockId || regionAccess.centerId?.blockId || null;
+    usersMap.set(userId, {
+      userId: user._id, employeeId: user.userId, name: user.name, email: user.email,
+      role: role ? { _id: role._id, roleName: role.roleName, roleCode: role.roleCode } : null,
+      regionAccess: { scope: regionAccess.scope, district, block, center: regionAccess.centerId },
+    });
   }
-
-  // ==========================================================
-  // FINAL ACCESSIBLE USERS
-  // ==========================================================
-
-  const finalUsers = [
-    ...usersMap.values(),
-  ];
-
-
-
-
-
-
-
-  return finalUsers;
+  return [...usersMap.values()];
 };
 
-// ============================================================
 // GET ACCESS BASED ATTENDANCE
 // ============================================================
 

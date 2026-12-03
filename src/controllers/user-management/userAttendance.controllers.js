@@ -16,6 +16,7 @@ import { syncGamificationPointsForActivity } from "../../services/gamification-m
 import { HolidayCalendar } from "../../models/hr-management/holidayCalendar.models.js";
 import { EmployeeHolidaySelections } from "../../models/hr-management/employeeHolidaySelections.models.js";
 import { UserDesignation } from "../../models/user-management/userDesignation.models.js";
+import { UserAttendanceAccess } from "../../models/user-management/userAttendanceAccess.models.js";
 
 import { UserLeave } from "../../models/user-management/userLeave.models.js";
 import { UserLeaveBalance } from "../../models/user-management/userLeaveBalance.models.js";
@@ -400,6 +401,39 @@ export const getUserAttendance = async (
 
     const filter = {};
 
+    // Apply the configured designation visibility for the Attendance Management view.
+    // If no rule is configured for this viewer, preserve the existing permission-based behavior.
+    if (req.user?._id) {
+      const userRules = await UserAttendanceAccess.find({
+        accessType: "Attendance Management",
+        accessMode: "User Wise",
+        userId: req.user._id,
+      }).select("allowedDesignationIds").lean();
+
+      const viewerDesignationMappings = await UserDesignation.find({
+        userId: req.user._id,
+        isActive: true,
+      }).select("designationId").lean();
+
+      const designationRules = userRules.length || !viewerDesignationMappings.length
+        ? []
+        : await UserAttendanceAccess.find({
+            accessType: "Attendance Management",
+            accessMode: "Designation Wise",
+            designationId: { $in: viewerDesignationMappings.map((item) => item.designationId) },
+          }).select("allowedDesignationIds").lean();
+
+      const isConfigured = userRules.length > 0 || designationRules.length > 0;
+      if (isConfigured) {
+        const effectiveRules = userRules.length ? userRules : designationRules;
+        const allowedDesignationIds = [...new Set(effectiveRules.flatMap((rule) => (rule.allowedDesignationIds || []).map(String)))];
+        const allowedMappings = allowedDesignationIds.length
+          ? await UserDesignation.find({ designationId: { $in: allowedDesignationIds }, isActive: true }).select("userId").lean()
+          : [];
+        const allowedUserIds = [...new Set(allowedMappings.map((item) => String(item.userId)))];
+        filter.userId = { $in: allowedUserIds };
+      }
+    }
 
     // ========================================================
     // USER FILTER
@@ -432,8 +466,13 @@ export const getUserAttendance = async (
       }
 
 
-      filter.userId =
-        userId;
+      if (filter.userId?.$in) {
+        filter.userId = filter.userId.$in.includes(String(userId))
+          ? userId
+          : { $in: [] };
+      } else {
+        filter.userId = userId;
+      }
     }
 
 

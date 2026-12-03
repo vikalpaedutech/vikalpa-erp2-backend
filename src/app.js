@@ -124,6 +124,7 @@ import biometricAttendanceRouter from "./routes/user-management/biometricAttenda
 import gamificationRouter from "./routes/gamification-management/gamification.routes.js";
 import userPermissionRouter from "./routes/user-management/userPermission.routes.js";
 import dashboardRouter from "./routes/dashboard-management/dashboard.routes.js";
+import inventoryRouter from "./routes/inventory-management/inventory.routes.js";
 import hrmsRouter from "./routes/hr-management/hrms.routes.js";
 import holidayCalendarRouter from "./routes/hr-management/holidayCalendar.routes.js";
 
@@ -399,6 +400,8 @@ export default app;
 // are returned as JSON so the frontend can render/download them.
 // ============================================================
 
+app.use("/api/v1/inventory-management", inventoryRouter);
+
 app.use((err, req, res, next) => {
     if (res.headersSent) {
         return next(err);
@@ -426,3 +429,4 @@ app.use((err, req, res, next) => {
 
     return res.status(safeStatusCode).json(response);
 });
+

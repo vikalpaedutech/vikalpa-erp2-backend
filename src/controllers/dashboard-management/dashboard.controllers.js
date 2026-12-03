@@ -18,6 +18,7 @@ import { Center } from "../../models/region-management/center.models.js";
 import { asyncHandler } from "../../utils/async-handler.js";
 import { ApiError } from "../../utils/api-error.js";
 import { buildEnrollmentAccessFilter, buildRegionDocumentFilter, getUserScope, isAdminUser } from "../../utils/dashboard-access.utils.js";
+import { getSignedUrlForSpacesKey } from "../../utils/space.utils.js";
 
 const oid = (v) => v && mongoose.Types.ObjectId.isValid(v) ? new mongoose.Types.ObjectId(v) : null;
 const parseIds = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -33,6 +34,7 @@ const studentFieldMap = {
   enrollmentDate:"Enrollment Date", program:"Program", batch:"Batch", district:"District", block:"Block", center:"Center", centerCode:"Center Code"
 };
 const defaultStudentFields = ["srn","rollNumber","name","fatherName","motherName","parentContact","gender","class","board","status","program","batch","district","block","center"];
+const defaultDownloadStudentFields = [...defaultStudentFields, "enrollmentDate"];
 const downloadFieldMap = { ...studentFieldMap, absentCount:"Absent Days", totalDays:"Total Days", absentPercentage:"Absent Percentage", attendanceDate:"Attendance Date", attendance:"Attendance" };
 
 const workbookResponse = (res, sheets, filename) => {
@@ -210,7 +212,62 @@ async function regionAttendanceData(req) {
 export const getStudentAttendanceDashboard=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const d=await regionAttendanceData(req);res.json({success:true,data:d});});
 export const exportStudentAttendanceDashboard=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const d=await regionAttendanceData(req);return workbookResponse(res,[["Attendance",d.table],["District",d.district],["Block",d.block],["Center",d.center]],"student-attendance-dashboard");});
 
-export const exportAttendanceStudentData=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const {from,to}=dateRange(req.query,1);const pipe=await attendanceEnrollmentPipeline(req,req.query,from,to);pipe.push(...studentLookups(),{$project:{program:"$programs.programName",batch:"$batches.batchName",srn:"$students.studentSrn",name:"$students.name",father:"$students.fatherName",district:"$districts.districtName",block:"$blocks.blockName",center:"$centers.centerName",attendance:"$attendance"}},{$unwind:{path:"$attendance",preserveNullAndEmptyArrays:true}},{$project:{Program:"$program",Batch:"$batch",SRN:"$srn",Name:"$name",Father:"$father",District:"$district",Block:"$block",Center:"$center",Date:"$attendance.date", "Attendance Data":{$cond:[{$ifNull:["$attendance.date",false]},"Marked","Not Marked"]},Attendance:{$ifNull:["$attendance.status","Absent"]}}});const rows=await StudentEnrollment.aggregate(pipe).allowDiskUse(true);return workbookResponse(res,[["Student Attendance",rows]],"attendance-student-data");});
+export const exportAttendanceStudentData = asyncHandler(async (req, res) => {
+  await assertProgramBatchSelection(req, req.query);
+  const { from, to } = dateRange(req.query, 1);
+  const pipe = await attendanceEnrollmentPipeline(req, req.query, from, to);
+
+  pipe.push(
+    ...studentLookups(),
+    {
+      $project: {
+        program: "$programs.programName",
+        batch: "$batches.batchName",
+        studentId: "$students._id",
+        srn: "$students.studentSrn",
+        name: "$students.name",
+        father: "$students.fatherName",
+        district: "$districts.districtName",
+        block: "$blocks.blockName",
+        center: "$centers.centerName",
+        attendance: 1,
+      },
+    },
+  );
+
+  const students = await StudentEnrollment.aggregate(pipe).allowDiskUse(true);
+  const rows = [];
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  for (const student of students) {
+    const attendanceByDate = new Map(
+      (student.attendance || []).map((record) => [
+        startOfDay(record.date).toISOString().slice(0, 10),
+        record,
+      ]),
+    );
+
+    for (let day = startOfDay(from); day <= startOfDay(to); day = new Date(day.getTime() + dayMs)) {
+      const dateKey = day.toISOString().slice(0, 10);
+      const attendanceRecord = attendanceByDate.get(dateKey);
+      rows.push({
+        Program: student.program || "",
+        Batch: student.batch || "",
+        SRN: student.srn || "",
+        Name: student.name || "",
+        Father: student.father || "",
+        District: student.district || "",
+        Block: student.block || "",
+        Center: student.center || "",
+        Date: new Date(day),
+        "Attendance Data": attendanceRecord ? "Marked" : "Not Marked",
+        Attendance: attendanceRecord?.status || "",
+      });
+    }
+  }
+
+  return workbookResponse(res, [["Student Attendance", rows]], "attendance-student-data");
+});
 
 function callingStatusExpr() {
   const status = { $toLower: { $trim: { input: { $ifNull: ["$lastCall.callingStatus", "$callingDetail.callingStatus"] } } } };
@@ -287,7 +344,7 @@ async function centerUploadData(req) {
       ] } } }, { $sort: { date: -1 } }
     ], as: "uploads" } },
     { $project: {
-      _id: 0, districtId: "$_id.districtId", blockId: "$_id.blockId", centerId: "$_id.centerId", batchId: "$_id.batchId", programId: "$_id.programId",
+      _id: 0, attendanceId: { $arrayElemAt: ["$uploads._id", 0] }, districtId: "$_id.districtId", blockId: "$_id.blockId", centerId: "$_id.centerId", batchId: "$_id.batchId", programId: "$_id.programId",
       district: { $ifNull: [{ $arrayElemAt: ["$district.districtName", 0] }, ""] },
       block: { $ifNull: [{ $arrayElemAt: ["$block.blockName", 0] }, ""] },
       center: { $ifNull: [{ $arrayElemAt: ["$center.centerName", 0] }, ""] },
@@ -295,23 +352,63 @@ async function centerUploadData(req) {
       program: { $ifNull: [{ $arrayElemAt: ["$program.programName", 0] }, ""] },
       uploaded: { $cond: [{ $gt: [{ $size: "$uploads" }, 0] }, 1, 0] },
       latestUpload: { $arrayElemAt: ["$uploads.date", 0] },
-      fileName: { $arrayElemAt: ["$uploads.file.fileName", 0] },
-      fileUrl: { $arrayElemAt: ["$uploads.file.url", 0] }
+      fileKey: { $arrayElemAt: ["$uploads.file.publicId", 0] },
+      fileName: { $arrayElemAt: ["$uploads.file.fileName", 0] }
     } }
   ];
-  const allTable = await StudentEnrollment.aggregate(pipe).allowDiskUse(true);
+  const rawTable = await StudentEnrollment.aggregate(pipe).allowDiskUse(true);
+  const allTable = await Promise.all(rawTable.map(async (row) => ({
+    ...row,
+    fileUrl: row.fileKey ? await getSignedUrlForSpacesKey(row.fileKey, 900).catch(() => "") : "",
+  })));
   let table = allTable;
   if (["true", "1"].includes(String(req.query.notUploaded || req.query.notMarked).toLowerCase())) table = table.filter(x => !x.uploaded);
   const summary = { total: allTable.length, uploaded: allTable.filter(x => x.uploaded).length, pending: allTable.filter(x => !x.uploaded).length };
-  return { from, to, summary, table, uploads: [], history: table, byCenter: table };
+  const exportTable = allTable.map(({ attendanceId, districtId, blockId, centerId, batchId, programId, fileKey, ...row }, index) => ({ "#": index + 1, ...row }));
+  return { from, to, summary, table, exportTable };
 }
 
 export const getCenterAttendanceUploadDashboard=asyncHandler(async(req,res)=>res.json({success:true,data:await centerUploadData(req)}));
-export const exportCenterAttendanceUploadDashboard=asyncHandler(async(req,res)=>{const d=await centerUploadData(req);return workbookResponse(res,[["Center Upload Status",d.table]],"center-attendance-upload-dashboard");});
+export const exportCenterAttendanceUploadDashboard=asyncHandler(async(req,res)=>{const d=await centerUploadData(req);return workbookResponse(res,[["Center Upload Status",d.exportTable]],"center-attendance-upload-dashboard");});
 
-async function downloadStudentRows(req){const type=String(req.query.type||"student-details");const rows=await studentRowsAggregate(req,req.query,"active");if(type==="student-details")return rows;const {from,to}=dateRange(req.query,1);const days=Math.floor((startOfDay(to)-startOfDay(from))/86400000)+1;const pipe=[{$match:await accessMatch(req,req.query,"active")},attendanceLookup(from,to),...studentLookups(),{$project:{enrollmentId:"$_id",studentId:1,program:"$programs.programName",batch:"$batches.batchName",srn:"$students.studentSrn",name:"$students.name",fatherName:"$students.fatherName",district:"$districts.districtName",block:"$blocks.blockName",center:"$centers.centerName",attendance:"$attendance"}}];if(type==="attendance-details")pipe.push({$unwind:{path:"$attendance",preserveNullAndEmptyArrays:true}},{$project:{enrollmentId:1,program:1,batch:1,srn:1,name:1,fatherName:1,district:1,block:1,center:1,attendanceDate:"$attendance.date",attendance:{$ifNull:["$attendance.status","Absent"]}}});else pipe.push({$project:{enrollmentId:1,program:1,batch:1,srn:1,name:1,fatherName:1,district:1,block:1,center:1,absentCount:{$subtract:[days,{$size:{$filter:{input:"$attendance",as:"a",cond:{$eq:["$$a.status","Present"]}}}}]},totalDays:{$literal:days}}},{$addFields:{absentPercentage:{$cond:[{$gt:["$totalDays",0]},{$round:[{$multiply:[{$divide:["$absentCount","$totalDays"]},100]},2]},0]}}});const out=await StudentEnrollment.aggregate(pipe).allowDiskUse(true);if(type==="continuous-absentee")return out.filter(x=>x.absentCount===x.totalDays);if(type==="mostly-absent")return out.sort((a,b)=>b.absentPercentage-a.absentPercentage||b.absentCount-a.absentCount);return out;}
+async function downloadStudentRows(req) {
+  const type = String(req.query.type || "student-details");
+  const { from, to } = type === "student-details" ? { from: null, to: null } : dateRange(req.query, 1);
+  const days = from && to ? Math.floor((startOfDay(to) - startOfDay(from)) / 86400000) + 1 : 0;
+  const pipeline = [
+    { $match: await accessMatch(req, req.query, "active") },
+    ...(from ? [attendanceLookup(from, to)] : []),
+    ...studentLookups(),
+    { $project: { ...studentProjection().$project, ...(from ? { attendance: 1 } : {}) } },
+  ];
+
+  if (type === "attendance-details") {
+    pipeline.push(
+      { $unwind: { path: "$attendance", preserveNullAndEmptyArrays: true } },
+      { $addFields: {
+        attendanceDate: "$attendance.date",
+        attendance: { $ifNull: ["$attendance.status", "Absent"] },
+      } },
+      { $project: { attendance: 1, attendanceDate: 1, srn: 1, rollNumber: 1, name: 1, fatherName: 1, motherName: 1, personalContact: 1, parentContact: 1, otherContact: 1, dob: 1, gender: 1, category: 1, address: 1, class: 1, board: 1, status: 1, enrollmentDate: 1, program: 1, batch: 1, district: 1, block: 1, center: 1, centerCode: 1 } }
+    );
+  } else if (type !== "student-details") {
+    pipeline.push(
+      { $addFields: {
+        absentCount: { $subtract: [days, { $size: { $filter: { input: "$attendance", as: "a", cond: { $eq: ["$$a.status", "Present"] } } } }] },
+        totalDays: { $literal: days },
+      } },
+      { $addFields: { absentPercentage: { $cond: [{ $gt: ["$totalDays", 0] }, { $round: [{ $multiply: [{ $divide: ["$absentCount", "$totalDays"] }, 100] }, 2] }, 0] } } },
+      { $project: { attendance: 0 } }
+    );
+  }
+
+  const rows = await StudentEnrollment.aggregate(pipeline).allowDiskUse(true);
+  if (type === "continuous-absentee") return rows.filter((row) => row.absentCount === row.totalDays);
+  if (type === "mostly-absent") return rows.sort((a, b) => b.absentPercentage - a.absentPercentage || b.absentCount - a.absentCount);
+  return rows;
+}
 export const getDownloadStudentsOptions=asyncHandler(async(req,res)=>res.json({success:true,data:{fieldOptions:downloadFieldMap,types:[{value:"student-details",label:"Student Details"},{value:"continuous-absentee",label:"Continuous Absentee Students Detail"},{value:"mostly-absent",label:"Mostly Absent Students Detail"},{value:"attendance-details",label:"Student Attendance Details"}]}}));
-export const downloadStudentsDashboard=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const type=String(req.query.type||"student-details");if(type!=="student-details"&&!req.query.from&&!req.query.to)throw new ApiError(400,"Date range is mandatory for this download type");const rows=await downloadStudentRows(req);const allowed=Object.keys(downloadFieldMap).filter(x=>type==="attendance-details"||!['attendanceDate','attendance'].includes(x));const defaults=type==="attendance-details"?[...defaultStudentFields,"attendanceDate","attendance"]:defaultStudentFields;const fields=safeFields(req.query.fields,allowed,defaults);return workbookResponse(res,[["Students",rows.map(r=>Object.fromEntries(fields.map(f=>[downloadFieldMap[f],r[f]??""]))) ]],`students-${type}`);});
+export const downloadStudentsDashboard=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const type=String(req.query.type||"student-details");if(type!=="student-details"&&!req.query.from&&!req.query.to)throw new ApiError(400,"Date range is mandatory for this download type");const rows=await downloadStudentRows(req);const allowed=Object.keys(downloadFieldMap).filter(x=>type==="attendance-details"||!['attendanceDate','attendance'].includes(x));const defaults=type==="attendance-details"?[...defaultDownloadStudentFields,"attendanceDate","attendance"]:defaultDownloadStudentFields;const fields=safeFields(req.query.fields,allowed,defaults);return workbookResponse(res,[["Students",rows.map(r=>Object.fromEntries(fields.map(f=>[downloadFieldMap[f],r[f]??""]))) ]],`students-${type}`);});
 
 async function accessibleExams(req,q={}){const filter={isActive:true};if(!isAdminUser(req)){const {programIds,batchIds}=await getUserScope(req.user._id);filter.programId={$in:programIds.map(oid).filter(Boolean)};filter.batchId={$in:batchIds.map(oid).filter(Boolean)};}for(const f of ["programId","batchId"]){if(oid(q[f]))filter[f]=oid(q[f]);}if(q.subject)filter.subject=q.subject;if(q.examType)filter.examType=q.examType;if(q.from||q.to){const {from,to}=dateRange(q,1);filter.examDate={$gte:from,$lte:to};}return Exam.find(filter).select("_id examName examCode examDate subject examType maximumMarks programId batchId isActive").sort({examDate:-1}).lean();}
 

@@ -217,3 +217,19 @@ export const uploadOnboardingDocuments = multer({
   },
   limits: { fileSize: 1 * 1024 * 1024, files: 8 },
 });
+
+
+// INVENTORY INVOICE ATTACHMENTS - PDF / common image formats, max 10 MB
+const inventoryInvoiceFileFilter = (req, file, cb) => {
+  const allowed = ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"];
+  if (!allowed.includes(String(file.mimetype || "").toLowerCase())) {
+    return cb(new Error("Only PDF, JPG, PNG, WEBP and GIF files are allowed."), false);
+  }
+  cb(null, true);
+};
+
+export const uploadInventoryInvoice = multer({
+  storage,
+  fileFilter: inventoryInvoiceFileFilter,
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+});

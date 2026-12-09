@@ -137,7 +137,7 @@ const getAllCenters = asyncHandler(async (req, res) => {
 
   const limit = Math.min(
     Math.max(Number(req.query.limit) || 10, 1),
-    100
+    500
   );
 
   const skip = (page - 1) * limit;

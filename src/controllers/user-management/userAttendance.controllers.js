@@ -401,34 +401,34 @@ export const getUserAttendance = async (
 
     const filter = {};
 
-    // Apply the configured designation visibility for the Attendance Management view.
-    // If no rule is configured for this viewer, preserve the existing permission-based behavior.
+    // Apply the configured role visibility for the Attendance Management view.
+    // If no role-based rule is configured for this viewer, preserve the existing permission-based behavior.
     if (req.user?._id) {
       const userRules = await UserAttendanceAccess.find({
         accessType: "Attendance Management",
         accessMode: "User Wise",
         userId: req.user._id,
-      }).select("allowedDesignationIds").lean();
+      }).select("allowedRoleIds").lean();
 
-      const viewerDesignationMappings = await UserDesignation.find({
+      const viewerRoleMappings = await UserRole.find({
         userId: req.user._id,
         isActive: true,
-      }).select("designationId").lean();
+      }).select("roleId").lean();
 
-      const designationRules = userRules.length || !viewerDesignationMappings.length
+      const roleRules = userRules.length || !viewerRoleMappings.length
         ? []
         : await UserAttendanceAccess.find({
             accessType: "Attendance Management",
-            accessMode: "Designation Wise",
-            designationId: { $in: viewerDesignationMappings.map((item) => item.designationId) },
-          }).select("allowedDesignationIds").lean();
+            accessMode: "Role Wise",
+            roleId: { $in: viewerRoleMappings.map((item) => item.roleId) },
+          }).select("allowedRoleIds").lean();
 
-      const isConfigured = userRules.length > 0 || designationRules.length > 0;
+      const isConfigured = userRules.length > 0 || roleRules.length > 0;
       if (isConfigured) {
-        const effectiveRules = userRules.length ? userRules : designationRules;
-        const allowedDesignationIds = [...new Set(effectiveRules.flatMap((rule) => (rule.allowedDesignationIds || []).map(String)))];
-        const allowedMappings = allowedDesignationIds.length
-          ? await UserDesignation.find({ designationId: { $in: allowedDesignationIds }, isActive: true }).select("userId").lean()
+        const effectiveRules = userRules.length ? userRules : roleRules;
+        const allowedRoleIds = [...new Set(effectiveRules.flatMap((rule) => (rule.allowedRoleIds || []).map(String)))];
+        const allowedMappings = allowedRoleIds.length
+          ? await UserRole.find({ roleId: { $in: allowedRoleIds }, isActive: true }).select("userId").lean()
           : [];
         const allowedUserIds = [...new Set(allowedMappings.map((item) => String(item.userId)))];
         filter.userId = { $in: allowedUserIds };

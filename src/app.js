@@ -125,6 +125,7 @@ import gamificationRouter from "./routes/gamification-management/gamification.ro
 import userPermissionRouter from "./routes/user-management/userPermission.routes.js";
 import dashboardRouter from "./routes/dashboard-management/dashboard.routes.js";
 import inventoryRouter from "./routes/inventory-management/inventory.routes.js";
+import techCheckRouter from "./routes/inventory-management/techCheck.routes.js";
 import hrmsRouter from "./routes/hr-management/hrms.routes.js";
 import holidayCalendarRouter from "./routes/hr-management/holidayCalendar.routes.js";
 
@@ -401,6 +402,7 @@ export default app;
 // ============================================================
 
 app.use("/api/v1/inventory-management", inventoryRouter);
+app.use("/api/v1/tech-check", techCheckRouter);
 
 app.use((err, req, res, next) => {
     if (res.headersSent) {

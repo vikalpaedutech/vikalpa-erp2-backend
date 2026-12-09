@@ -1,0 +1,12 @@
+import { Router } from "express";
+import { verifyJWT } from "../../middlewares/auth.middlewares.js";
+import { requireAdmin } from "../../middlewares/permission.middlewares.js";
+import { getTechCheckOptions, getTechCheckAssets, submitTechCheck, saveTechCheckRecord, getTechCheckReport } from "../../controllers/inventory-management/techCheck.controllers.js";
+const router = Router();
+router.use(verifyJWT, requireAdmin);
+router.get("/options", getTechCheckOptions);
+router.get("/assets", getTechCheckAssets);
+router.patch("/record", saveTechCheckRecord);
+router.get("/report", getTechCheckReport);
+router.post("/submit", submitTechCheck);
+export default router;

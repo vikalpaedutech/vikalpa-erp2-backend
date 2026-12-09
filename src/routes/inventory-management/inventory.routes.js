@@ -5,11 +5,16 @@ import {
   listInventory, createInventory, updateInventory, deleteInventory,
   uploadInventoryInvoice, getInventoryInvoiceUrl, getAssignmentOptions,
   listAssignments, createAssignment, cancelAssignment, listTransactions,
+  downloadAssetBulkTemplate, bulkRegisterAssets, downloadAssignmentBulkTemplate, bulkCreateAssignments,
 } from "../../controllers/inventory-management/inventory.controllers.js";
-import { uploadInventoryInvoice as inventoryInvoiceUpload } from "../../middlewares/upload.middlewares.js";
+import { uploadInventoryInvoice as inventoryInvoiceUpload, uploadSpreadsheet } from "../../middlewares/upload.middlewares.js";
 const router = Router();
 router.use(verifyJWT);
 router.get("/assignments/options", requireAdmin, getAssignmentOptions);
+router.get("/bulk/assets/template", requireAdmin, downloadAssetBulkTemplate);
+router.post("/bulk/assets", requireAdmin, uploadSpreadsheet.single("file"), bulkRegisterAssets);
+router.get("/bulk/assignments/template", requireAdmin, downloadAssignmentBulkTemplate);
+router.post("/bulk/assignments", requireAdmin, uploadSpreadsheet.single("file"), bulkCreateAssignments);
 router.get("/assignments", requireAdmin, listAssignments);
 router.post("/assignments", requireAdmin, createAssignment);
 router.patch("/assignments/:id/cancel", requireAdmin, cancelAssignment);

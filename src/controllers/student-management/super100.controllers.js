@@ -311,11 +311,14 @@ export const exportHS100Selections = asyncHandler(async (req, res) => {
     HS100SelectionVerified.find({ ...sourceScope, $or: [{ sourceId: null }, { sourceId: { $exists: false } }] }).lean(),
   ]);
   const bySource = new Map(overrides.map((r) => [String(r.sourceId), r]));
+  const sourceById = new Map(source.map((r) => [String(r._id), r]));
   let rows = [...source.map((r) => ({ ...r, ...(bySource.get(String(r._id)) || {}), _id: r._id })), ...added];
+
   if (!admin) {
     const allowedDistrictKeys = new Set(allowedDistricts.map(normalizeDistrictKey));
     rows = rows.filter((r) => allowedDistrictKeys.has(normalizeDistrictKey(r.districtName)));
   }
+
   const filters = ["district", "batch", "admissionYear", "collegeType"];
   for (const key of filters) {
     const value = clean(req.query[key]);
@@ -326,12 +329,16 @@ export const exportHS100Selections = asyncHandler(async (req, res) => {
         : clean(r[field]) === value);
     }
   }
+
   const search = clean(req.query.search);
   if (search) {
     const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
     rows = rows.filter((r) => ["student", "father", "srn", "rollnumber", "districtName", "collegeName", "unqId"].some((k) => rx.test(clean(r[k]))));
   }
-  const exportFields = [...fields, "sourceId", "photo", "photoKey", "photoFileName", "callingStatus", "callingSubStatus", "callingNotes", "callingLogs", "updatedBy", "createdAt", "updatedAt"];
+
+  // Sheet 1 preserves the existing export (including verified values) and adds
+  // the source document _id plus the linked verified document's sourceId.
+  const exportFields = ["_id", ...fields, "sourceId", "photo", "photoKey", "photoFileName", "callingStatus", "callingSubStatus", "callingNotes", "callingLogs", "updatedBy", "createdAt", "updatedAt"];
   const data = await Promise.all(rows.map(async (r) => {
     let photoLink = r.photo?.url || "";
     if (r.photo?.key) {
@@ -339,18 +346,122 @@ export const exportHS100Selections = asyncHandler(async (req, res) => {
     }
     return Object.fromEntries(exportFields.map((key) => [
       key,
+      key === "_id" || key === "updatedBy" || key === "sourceId" ? String(r[key] || "") :
       key === "photo" ? photoLink :
       key === "photoKey" ? (r.photo?.key || "") :
       key === "photoFileName" ? (r.photo?.fileName || "") :
       key === "callingLogs" ? (r.callingLogs || []).map((x) => `${x.callingStatus} / ${x.callingSubStatus} / ${x.notes} / ${x.calledAt || ""}`).join(" | ") :
-      key === "updatedBy" || key === "sourceId" ? String(r[key] || "") :
       r[key] ?? "",
     ]));
   }));
+
+  // Sheet 2 compares every original Super100Selection schema field against
+  // its corresponding value in hs100selectionsVerified. Updated columns remain
+  // blank unless the verified value is genuinely different from the original.
+  const comparisonFields = Object.keys(Super100Selection.schema.paths).filter((key) => key !== "_id");
+  const comparisonHeaders = ["_id", "sourceId", ...comparisonFields.flatMap((key) => [key, `updated-${key}`])];
+  const comparable = (value) => {
+    if (value === undefined || value === null) return "";
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value === "object" && value?._bsontype === "ObjectId") return String(value);
+    if (typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  };
+
+  const newEntryRows = rows.filter((row) => !sourceById.has(String(row._id)));
+
+  // Sheet 2 contains only records linked to an original Super100Selection.
+  // New entries are separated into their own sheet below.
+  const comparisonRows = rows
+    .filter((row) => sourceById.has(String(row._id)))
+    .map((row) => {
+      const original = sourceById.get(String(row._id));
+      const verified = bySource.get(String(original._id));
+      const result = {
+        _id: String(original._id),
+        sourceId: verified?.sourceId ? String(verified.sourceId) : "",
+      };
+      for (const key of comparisonFields) {
+        const originalValue = original[key] ?? "";
+        const updatedValue = verified?.[key];
+        result[key] = originalValue;
+        result[`updated-${key}`] =
+          verified && comparable(updatedValue) !== comparable(originalValue)
+            ? updatedValue ?? ""
+            : "";
+      }
+      return result;
+    });
+
+  // Sheet 3 contains verified-only new entries, with all original schema
+  // fields populated from the submitted record and missing values left blank.
+  const newEntryHeaders = ["_id", ...comparisonFields];
+  const newEntryData = newEntryRows.map((row) => Object.fromEntries(
+    newEntryHeaders.map((key) => [
+      key,
+      key === "_id"
+        ? String(row[key] || "")
+        : row[key] === undefined || row[key] === null
+          ? ""
+          : row[key] instanceof Date
+            ? row[key].toISOString()
+            : typeof row[key] === "object" && row[key]?._bsontype === "ObjectId"
+              ? String(row[key])
+              : typeof row[key] === "object"
+                ? JSON.stringify(row[key])
+                : row[key],
+    ])
+  ));
+
+  // Sheet 4 summarizes original populated values in Super100Selection and
+  // how many linked records have a changed value per field. Counts use the
+  // same filtered source records included in this export.
+  const exportedSourceIds = new Set(
+    rows
+      .filter((row) => row.sourceId || sourceById.has(String(row._id)))
+      .map((row) => String(row.sourceId || row._id))
+      .filter((id) => sourceById.has(id))
+  );
+  const originalRowsForSummary = source.filter((row) => exportedSourceIds.has(String(row._id)));
+  const hasCountableOriginalValue = (value) => {
+    if (value === undefined || value === null) return false;
+    if (typeof value === "string") {
+      const normalized = value.trim();
+      return normalized !== "" && normalized.toLowerCase() !== "na";
+    }
+    return true;
+  };
+  const summaryRows = comparisonFields.map((key) => ({
+    Field: key,
+    "Original Count": originalRowsForSummary.filter((row) => hasCountableOriginalValue(row[key])).length,
+    "Updated Count": comparisonRows.filter((row) => {
+      const value = row[`updated-${key}`];
+      return value !== undefined && value !== null && value !== "";
+    }).length,
+  }));
+  summaryRows.push({
+    Field: "New Entries",
+    "Original Count": "",
+    "Updated Count": newEntryRows.length,
+  });
+
+  const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(data, { header: exportFields });
   ws["!cols"] = exportFields.map((key) => ({ wch: Math.min(40, Math.max(16, key.length + 2)) }));
-  const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "HS100 Selection");
+
+  const comparisonWs = XLSX.utils.json_to_sheet(comparisonRows, { header: comparisonHeaders });
+  comparisonWs["!cols"] = comparisonHeaders.map((key) => ({ wch: Math.min(32, Math.max(16, key.length + 2)) }));
+  XLSX.utils.book_append_sheet(wb, comparisonWs, "Comparison Report");
+
+  const newEntryWs = XLSX.utils.json_to_sheet(newEntryData, { header: newEntryHeaders });
+  newEntryWs["!cols"] = newEntryHeaders.map((key) => ({ wch: Math.min(32, Math.max(16, key.length + 2)) }));
+  XLSX.utils.book_append_sheet(wb, newEntryWs, "New Entries");
+
+  const summaryWs = XLSX.utils.json_to_sheet(summaryRows, { header: ["Field", "Original Count", "Updated Count"] });
+  summaryWs["!cols"] = [{ wch: 28 }, { wch: 18 }, { wch: 18 }];
+  XLSX.utils.book_append_sheet(wb, summaryWs, "Update Summary");
+
   const buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
   res.setHeader("Content-Disposition", 'attachment; filename="hs100-selection-report.xlsx"');
   res.type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").send(buffer);
@@ -453,6 +564,11 @@ export const updateHS100Selection = asyncHandler(async (req, res) => {
       existingVerified.photo = { key: "", url: "", fileName: "" };
     }
     Object.assign(existingVerified, update, { verifiedBy: req.user._id, updatedBy: req.user._id });
+    if (Object.keys(update).length) {
+      existingVerified.approvedAt = null;
+      existingVerified.approvedBy = null;
+      existingVerified.approvalRemark = "";
+    }
     if (callEntry) {
       existingVerified.callingLogs.push(callEntry);
       existingVerified.callingStatus = callEntry.callingStatus;
@@ -475,6 +591,7 @@ export const updateHS100Selection = asyncHandler(async (req, res) => {
     ...update,
     verifiedBy: req.user._id,
     updatedBy: req.user._id,
+    ...(Object.keys(update).length ? { approvedAt: null, approvedBy: null, approvalRemark: "" } : {}),
     ...(callEntry ? {
       callingStatus: callEntry.callingStatus,
       callingSubStatus: callEntry.callingSubStatus,
@@ -500,4 +617,137 @@ export const updateHS100Selection = asyncHandler(async (req, res) => {
     { new: true, upsert: true, setDefaultsOnInsert: true }
   );
   res.json({ success: true, message: "HS100 selection saved to verified collection", data: saved });
+});
+
+
+const getPendingHS100Changes = async () => {
+  const [sources, verified] = await Promise.all([
+    Super100Selection.find({}).lean(),
+    HS100SelectionVerified.find({ approvedAt: null }).lean(),
+  ]);
+  const sourceById = new Map(sources.map((row) => [String(row._id), row]));
+  const pending = [];
+  for (const record of verified) {
+    if (!record.sourceId) continue;
+    const original = sourceById.get(String(record.sourceId));
+    if (!original) continue;
+    const changedFields = fields.filter((key) => {
+      const a = original[key] ?? "";
+      const b = record[key] ?? "";
+      return String(a) !== String(b);
+    });
+    if (changedFields.length) pending.push({ verifiedId: String(record._id), sourceId: String(record.sourceId), student: record.student || original.student || "", srn: record.srn || original.srn || "", districtName: record.districtName || original.districtName || "", changedFields });
+  }
+  return { pending, sources, verified };
+};
+
+export const getHS100ApprovalSummary = asyncHandler(async (req, res) => {
+  const { pending, sources, verified } = await getPendingHS100Changes();
+  const allowed = await getAllowedDistrictNames(req);
+  const admin = await isHS100SelectionAdmin(req);
+  const sourceById = new Map(sources.map((row) => [String(row._id), row]));
+  const visiblePending = pending.filter((item) => admin || hasAllowedDistrict(allowed, sourceById.get(item.sourceId)?.districtName));
+  const newEntries = verified.filter((r) => !r.sourceId && !r.approvedAt && (admin || hasAllowedDistrict(allowed, r.districtName)));
+  res.json({ success: true, updateCount: visiblePending.length, newEntryCount: newEntries.length, pendingSourceIds: visiblePending.map((r) => r.sourceId) });
+});
+
+export const listPendingHS100Updates = asyncHandler(async (req, res) => {
+  const { pending, sources, verified } = await getPendingHS100Changes();
+  const sourceById = new Map(sources.map((r) => [String(r._id), r]));
+  const verifiedById = new Map(verified.map((r) => [String(r._id), r]));
+  const allowed = await getAllowedDistrictNames(req);
+  const admin = await isHS100SelectionAdmin(req);
+  const rows = pending.filter((p) => {
+    const source = sourceById.get(p.sourceId);
+    return admin || hasAllowedDistrict(allowed, source?.districtName);
+  }).map((p) => ({ ...p, original: sourceById.get(p.sourceId), updated: verifiedById.get(p.verifiedId) }));
+  res.json({ success: true, data: rows });
+});
+
+export const listPendingHS100NewEntries = asyncHandler(async (req, res) => {
+  const [rows, allowed, admin] = await Promise.all([
+    HS100SelectionVerified.find({ sourceId: null, approvedAt: null }).sort({ createdAt: -1 }).lean(),
+    getAllowedDistrictNames(req),
+    isHS100SelectionAdmin(req),
+  ]);
+  const data = rows.filter((r) => admin || hasAllowedDistrict(allowed, r.districtName));
+  res.json({ success: true, data });
+});
+
+export const approveHS100Update = asyncHandler(async (req, res) => {
+  const { verifiedId } = req.params;
+  const verified = await HS100SelectionVerified.findById(verifiedId);
+  if (!verified || !verified.sourceId || verified.approvedAt) throw new ApiError(404, "Pending update not found");
+  const source = await Super100Selection.findById(verified.sourceId);
+  if (!source) throw new ApiError(404, "Original student not found");
+  const allowed = await getAllowedDistrictNames(req);
+  if (!(await isHS100SelectionAdmin(req)) && !hasAllowedDistrict(allowed, source.districtName)) throw new ApiError(403, "You do not have access to this student");
+  const changed = {};
+  fields.forEach((key) => {
+    const oldValue = source[key] ?? "";
+    const newValue = verified[key] ?? "";
+    if (String(oldValue) !== String(newValue)) changed[key] = verified[key];
+  });
+  Object.assign(source, changed);
+  source.dataUpdatedBy = { userId: req.user._id, updatedAt: new Date(), remark: clean(req.body?.remark) };
+  await source.save();
+  verified.approvedAt = new Date();
+  verified.approvedBy = req.user._id;
+  verified.approvalRemark = clean(req.body?.remark);
+  await verified.save();
+  res.json({ success: true, message: "Update approved and applied to Super100 selection", data: source, updatedFields: Object.keys(changed) });
+});
+
+export const approveAllHS100Updates = asyncHandler(async (req, res) => {
+  const { pending } = await getPendingHS100Changes();
+  let approvedCount = 0, failed = [];
+  for (const item of pending) {
+    try {
+      const verified = await HS100SelectionVerified.findById(item.verifiedId);
+      const source = await Super100Selection.findById(item.sourceId);
+      if (!verified || !source || verified.approvedAt) continue;
+      const allowed = await getAllowedDistrictNames(req);
+      if (!(await isHS100SelectionAdmin(req)) && !hasAllowedDistrict(allowed, source.districtName)) continue;
+      fields.forEach((key) => { if (String(source[key] ?? "") !== String(verified[key] ?? "")) source[key] = verified[key]; });
+      source.dataUpdatedBy = { userId: req.user._id, updatedAt: new Date(), remark: clean(req.body?.remark) };
+      await source.save();
+      verified.approvedAt = new Date(); verified.approvedBy = req.user._id; verified.approvalRemark = clean(req.body?.remark);
+      await verified.save(); approvedCount++;
+    } catch (error) { failed.push({ verifiedId: item.verifiedId, reason: error.message }); }
+  }
+  res.json({ success: true, approvedCount, failed });
+});
+
+export const approveHS100NewEntry = asyncHandler(async (req, res) => {
+  const verified = await HS100SelectionVerified.findById(req.params.verifiedId);
+  if (!verified || verified.sourceId || verified.approvedAt) throw new ApiError(404, "Pending new entry not found");
+  const allowed = await getAllowedDistrictNames(req);
+  if (!(await isHS100SelectionAdmin(req)) && !hasAllowedDistrict(allowed, verified.districtName)) throw new ApiError(403, "You do not have access to this student");
+  const data = {};
+  fields.forEach((key) => { data[key] = verified[key] ?? (key === "placementDone" ? false : ""); });
+  data.dataUpdatedBy = { userId: req.user._id, updatedAt: new Date(), remark: clean(req.body?.remark) };
+  const created = await Super100Selection.create(data);
+  verified.sourceId = created._id;
+  verified.approvedAt = new Date(); verified.approvedBy = req.user._id; verified.approvalRemark = clean(req.body?.remark);
+  await verified.save();
+  res.status(201).json({ success: true, data: created });
+});
+
+export const approveAllHS100NewEntries = asyncHandler(async (req, res) => {
+  const rows = await HS100SelectionVerified.find({ sourceId: null, approvedAt: null }).lean();
+  let addedCount = 0, failed = [];
+  const allowed = await getAllowedDistrictNames(req);
+  const admin = await isHS100SelectionAdmin(req);
+  for (const row of rows) {
+    try {
+      if (!admin && !hasAllowedDistrict(allowed, row.districtName)) continue;
+      const data = {};
+      fields.forEach((key) => { data[key] = row[key] ?? (key === "placementDone" ? false : ""); });
+      data.dataUpdatedBy = { userId: req.user._id, updatedAt: new Date(), remark: clean(req.body?.remark) };
+      const created = await Super100Selection.create(data);
+      await HS100SelectionVerified.updateOne({ _id: row._id, sourceId: null }, { $set: { sourceId: created._id, approvedAt: new Date(), approvedBy: req.user._id, approvalRemark: clean(req.body?.remark) } });
+      addedCount++;
+    } catch (error) { failed.push({ verifiedId: String(row._id), reason: error.message }); }
+  }
+  res.json({ success: true, addedCount, failed });
 });

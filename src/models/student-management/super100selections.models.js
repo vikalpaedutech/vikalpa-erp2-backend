@@ -31,6 +31,7 @@ const super100SelectionSchema = new Schema({
   isActive: { type: Boolean, default: true },
   inactiveRemark: { type: String, trim: true, default: "" },
   inactiveAt: { type: Date, default: null },
+  dataUpdatedBy: { userId: { type: Schema.Types.ObjectId, ref: "User", default: null }, updatedAt: { type: Date, default: null }, remark: { type: String, trim: true, default: "" } },
 }, { timestamps: true });
 
 super100SelectionSchema.index({ isActive: 1, student: 1, srn: 1 });

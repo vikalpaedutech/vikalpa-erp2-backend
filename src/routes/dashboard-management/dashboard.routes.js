@@ -23,6 +23,9 @@ import {
   getExamMarksReport,
   exportExamMarksReport,
   exportExamStudentsData,
+  exportExamMarksCenterSummary,
+  exportExamMarksSummary,
+  exportExamMarksDetailed,
   getCopyCheckingDashboard,
   exportCopyCheckingDashboard,
   exportCopyCheckingStudentData,
@@ -75,6 +78,9 @@ router.get("/exams-marks", requirePermission("dashboard.exams-marks.view"), getE
 router.get("/exams-marks/report", requirePermission("dashboard.exams-marks.view"), getExamMarksReport);
 router.get("/exams-marks/export", requirePermission("dashboard.exams-marks.export"), exportExamMarksReport);
 router.get("/exams-marks/export-students", requirePermission("dashboard.exams-marks.student-export"), exportExamStudentsData);
+router.get("/exams-marks/export-center-summary", requirePermission("dashboard.exams-marks.export"), exportExamMarksCenterSummary);
+router.get("/exams-marks/export-summary", requirePermission("dashboard.exams-marks.export"), exportExamMarksSummary);
+router.get("/exams-marks/export-detailed", requirePermission("dashboard.exams-marks.student-export"), exportExamMarksDetailed);
 
 router.get("/copy-checking", requirePermission("dashboard.copy-checking.view"), getCopyCheckingDashboard);
 router.get("/copy-checking/export", requirePermission("dashboard.copy-checking.export"), exportCopyCheckingDashboard);

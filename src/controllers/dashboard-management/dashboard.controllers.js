@@ -410,7 +410,7 @@ async function downloadStudentRows(req) {
 export const getDownloadStudentsOptions=asyncHandler(async(req,res)=>res.json({success:true,data:{fieldOptions:downloadFieldMap,types:[{value:"student-details",label:"Student Details"},{value:"continuous-absentee",label:"Continuous Absentee Students Detail"},{value:"mostly-absent",label:"Mostly Absent Students Detail"},{value:"attendance-details",label:"Student Attendance Details"}]}}));
 export const downloadStudentsDashboard=asyncHandler(async(req,res)=>{await assertProgramBatchSelection(req,req.query);const type=String(req.query.type||"student-details");if(type!=="student-details"&&!req.query.from&&!req.query.to)throw new ApiError(400,"Date range is mandatory for this download type");const rows=await downloadStudentRows(req);const allowed=Object.keys(downloadFieldMap).filter(x=>type==="attendance-details"||!['attendanceDate','attendance'].includes(x));const defaults=type==="attendance-details"?[...defaultDownloadStudentFields,"attendanceDate","attendance"]:defaultDownloadStudentFields;const fields=safeFields(req.query.fields,allowed,defaults);return workbookResponse(res,[["Students",rows.map(r=>Object.fromEntries(fields.map(f=>[downloadFieldMap[f],r[f]??""]))) ]],`students-${type}`);});
 
-async function accessibleExams(req,q={}){const filter={isActive:true};if(!isAdminUser(req)){const {programIds,batchIds}=await getUserScope(req.user._id);filter.programId={$in:programIds.map(oid).filter(Boolean)};filter.batchId={$in:batchIds.map(oid).filter(Boolean)};}for(const f of ["programId","batchId"]){if(oid(q[f]))filter[f]=oid(q[f]);}if(q.subject)filter.subject=q.subject;if(q.examType)filter.examType=q.examType;if(q.from||q.to){const {from,to}=dateRange(q,1);filter.examDate={$gte:from,$lte:to};}return Exam.find(filter).select("_id examName examCode examDate subject examType maximumMarks programId batchId isActive").sort({examDate:-1}).lean();}
+async function accessibleExams(req,q={}){const filter={isActive:true};if(!isAdminUser(req)){const {programIds,batchIds}=await getUserScope(req.user._id);filter.programId={$in:programIds.map(oid).filter(Boolean)};filter.batchId={$in:batchIds.map(oid).filter(Boolean)};}for(const f of ["programId","batchId","examId"]){if(oid(q[f]))filter[f]=oid(q[f]);}if(q.subject)filter.subject=q.subject;if(q.examTypes){const types=String(q.examTypes).split(",").map(x=>x.trim()).filter(Boolean);if(types.length)filter.examType={$in:types};}else if(q.examType)filter.examType=q.examType;if(q.from||q.to){const {from,to}=dateRange(q,1);filter.examDate={$gte:from,$lte:to};}return Exam.find(filter).select("_id examName examCode examDate subject examType maximumMarks programId batchId isActive").sort({examDate:-1}).lean();}
 
 async function copyCheckingData(req) {
   await assertProgramBatchSelection(req, req.query);
@@ -588,3 +588,63 @@ export const exportExamStudentsData=asyncHandler(async(req,res)=>{const d=await 
 
 export const getDashboardAnalytics=asyncHandler(async(req,res)=>{const [s,a,c,u]=await Promise.all([studentRowsAggregate(req,req.query,"active"),regionAttendanceData(req),callingRows(req),centerUploadData(req)]);res.json({success:true,data:{summary:{activeStudents:unique(s.map(x=>x.studentId)).length,attendanceRecords:a.summary.totalStudent,present:a.summary.totalPresent,absent:a.summary.totalAbsent,callingLogs:c.rows.length,pdfUploads:u.summary.uploaded}}});});
 export const exportDashboardAnalytics=asyncHandler(async(req,res)=>{const [s,a,c,u]=await Promise.all([studentRowsAggregate(req,req.query,"active"),regionAttendanceData(req),callingRows(req),centerUploadData(req)]);return workbookResponse(res,[["Students",s],["Attendance",a.table],["Calling",c.rows],["CenterUploads",u.table]],"erp-dashboard");});
+
+
+export const exportExamMarksCenterSummary = asyncHandler(async(req,res)=>{
+  const exams=await accessibleExams(req,req.query);
+  const rows=[];
+  for(const exam of exams){
+    const query={...req.query,programId:String(exam.programId),batchId:String(exam.batchId)};
+    const pipeline=[
+      {$match:await accessMatch(req,query,"active")},
+      {$lookup:{from:"studentmarks",let:{eid:"$_id"},pipeline:[{$match:{$expr:{$and:[{$eq:["$enrollmentId","$$eid"]},{$eq:["$examId",exam._id]}]}}},{$limit:1}],as:"mark"}},
+      {$addFields:{hasMark:{$gt:[{$size:"$mark"},0]}}},
+      ...studentLookups(),
+      {$group:{_id:{district:"$districts.districtName",block:"$blocks.blockName",center:"$centers.centerName"},totalStudents:{$sum:1},totalMarksUpdated:{$sum:{$cond:["$hasMark",1,0]}}}},
+      {$project:{_id:0,District:"$_id.district",Block:"$_id.block",Center:"$_id.center", "Total Students": "$totalStudents","Total Marks Updated":"$totalMarksUpdated"}},
+      {$sort:{District:1,Block:1,Center:1}}
+    ];
+    const grouped=await StudentEnrollment.aggregate(pipeline).allowDiskUse(true);
+    rows.push(...grouped);
+  }
+  return workbookResponse(res,[["Center Marks Summary",rows]],"exam-marks-center-summary");
+});
+
+export const exportExamMarksSummary = asyncHandler(async(req,res)=>{
+  const exams=await accessibleExams(req,req.query);
+  const output=[];
+  for(const exam of exams){
+    const query={...req.query,programId:String(exam.programId),batchId:String(exam.batchId)};
+    const pipeline=[
+      {$match:await accessMatch(req,query,"active")},
+      {$lookup:{from:"studentmarks",let:{eid:"$_id"},pipeline:[{$match:{$expr:{$and:[{$eq:["$enrollmentId","$$eid"]},{$eq:["$examId",exam._id]}]}}},{$limit:1}],as:"mark"}},
+      {$addFields:{hasMark:{$gt:[{$size:"$mark"},0]}}},
+      ...studentLookups(),
+      {$group:{_id:{district:"$districts.districtName",block:"$blocks.blockName",center:"$centers.centerName"},totalStudents:{$sum:1},totalMarks:{$sum:{$cond:["$hasMark",1,0]}}}},
+      {$project:{_id:0,District:"$_id.district",Block:"$_id.block",Center:"$_id.center", "Total Students":"$totalStudents","Total Marks":"$totalMarks"}},
+      {$sort:{District:1,Block:1,Center:1}}
+    ];
+    const grouped=await StudentEnrollment.aggregate(pipeline).allowDiskUse(true);
+    const batchDoc=await Batch.findById(exam.batchId).select("batchName").lean();
+    grouped.forEach(row=>output.push({...row,Batch:batchDoc?.batchName||String(exam.batchId),"Exam Name":exam.examName,"Exam Type":exam.examType||"","Exam Date":exam.examDate}));
+  }
+  return workbookResponse(res,[["Exam Summary",output]],"exam-marks-summary");
+});
+
+export const exportExamMarksDetailed = asyncHandler(async(req,res)=>{
+  const exams=await accessibleExams(req,req.query);
+  const sheets=[];
+  for(const exam of exams){
+    const query={...req.query,programId:String(exam.programId),batchId:String(exam.batchId)};
+    const pipe=[
+      {$match:await accessMatch(req,query,"active")},
+      {$lookup:{from:"studentmarks",let:{eid:"$_id"},pipeline:[{$match:{$expr:{$and:[{$eq:["$enrollmentId","$$eid"]},{$eq:["$examId",exam._id]}]}}},{$limit:1}],as:"mark"}},
+      {$unwind:{path:"$mark",preserveNullAndEmptyArrays:true}},
+      ...studentLookups(),
+      {$project:{District:"$districts.districtName",Block:"$blocks.blockName",Center:"$centers.centerName",SRN:"$students.studentSrn",Student:"$students.name",Father:"$students.fatherName", "Exam Name":{$literal:exam.examName},"Exam Type":{$literal:exam.examType||""},ExamDate:{$literal:exam.examDate},"Total Marks":{$literal:exam.maximumMarks},"Obtained Marks":{$ifNull:["$mark.obtainedMarks",""]},"Marks Updated":{$cond:[{$ifNull:["$mark._id",false]},"Yes","No"]}}}
+    ];
+    const rows=await StudentEnrollment.aggregate(pipe).allowDiskUse(true);
+    sheets.push([String(exam.examCode||exam.examName).slice(0,31),rows]);
+  }
+  return workbookResponse(res,sheets.length?sheets:[["Exam Details",[]]],"exam-marks-detailed");
+});

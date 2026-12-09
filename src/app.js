@@ -85,6 +85,7 @@ import studentCopyCheckingRouter from "./routes/student-management/studentCopyCh
 import centerWiseAttendanceRouter from "./routes/student-management/centerWiseAttendance.routes.js";
 
 import examRouter from "./routes/academic-management/exam.routes.js";
+import examTypeRouter from "./routes/academic-management/examType.routes.js";
 
 import billRouter from "./routes/finance-management/bill.routes.js";
 import billAuditorRouter from "./routes/finance-management/billAuditor.routes.js";
@@ -260,6 +261,11 @@ app.use(
 app.use(
     "/api/v1/academic-management/exams",
     examRouter
+);
+
+app.use(
+    "/api/v1/academic-management/exam-types",
+    examTypeRouter
 );
 
 app.use(
